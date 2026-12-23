@@ -79,3 +79,8 @@ target-linux/
 # V8 profiler logs
 isolate-*-v8.log
 *-v8.log
+
+# Vitest JSON gate reports
+omni-results.json
+pg-results.json
+pg-chaos-results.json

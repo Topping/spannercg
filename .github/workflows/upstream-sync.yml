@@ -1,0 +1,184 @@
+name: Nightly Upstream Sync & Automated PR
+
+on:
+  schedule:
+    # Daily at 05:17 UTC
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: upstream-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    name: Merge cloudspannerecosystem/spannercg & Verify Fork Gates
+    if: github.repository != 'cloudspannerecosystem/spannercg'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: cg_admin
+          POSTGRES_PASSWORD: cg_ci_password
+          POSTGRES_DB: spannercg
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U cg_admin -d spannercg"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+    steps:
+      - name: Checkout fork main with full history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Ensure upstream Nightly Omni Soak workflow stays disabled on fork
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow disable nightly-omni.yml --repo "${{ github.repository }}" >/dev/null 2>&1 || true
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Fetch upstream/main and check for new commits
+        id: check
+        run: |
+          git remote add upstream https://github.com/cloudspannerecosystem/spannercg.git
+          git remote set-url --push upstream DISABLED
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+
+          if git merge-base --is-ancestor refs/remotes/upstream/main HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "Fork main already incorporates upstream/main ($(git rev-parse --short refs/remotes/upstream/main))."
+            exit 0
+          fi
+
+          UPSTREAM_SHA="$(git rev-parse --short refs/remotes/upstream/main)"
+          NEW_COUNT="$(git rev-list --count HEAD..refs/remotes/upstream/main)"
+          NEW_OMNI_TESTS="$(git diff --name-status HEAD...refs/remotes/upstream/main -- '__tests__/*-omni.test.ts' || true)"
+          echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "branch=sync/upstream-${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "new_count=${NEW_COUNT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "new_omni_tests<<EOF"
+            echo "${NEW_OMNI_TESTS}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attempt merge of upstream/main and run full fork verification gates
+        id: verify
+        if: steps.check.outputs.up_to_date == 'false'
+        continue-on-error: true
+        env:
+          SPANNERCG_POSTGRES_URL: postgresql://cg_admin:cg_ci_password@127.0.0.1:5432/spannercg
+          SPANNERCG_PG_REQUIRED: '1'
+          GOOGLE_APPLICATION_CREDENTIALS: /nonexistent/spannercg-pg-no-adc.json
+        run: |
+          set -e
+          exec > >(tee sync-verify.log) 2>&1
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${{ steps.check.outputs.branch }}"
+
+          if ! git merge --no-ff --no-edit refs/remotes/upstream/main; then
+            echo "=== MERGE CONFLICT FILES ==="
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            exit 10
+          fi
+
+          PGPASSWORD=cg_ci_password psql -h 127.0.0.1 -p 5432 -U cg_admin -d spannercg \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" \
+            -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC;"
+
+          npm ci
+          npm run verify:fork
+
+      - name: Push sync branch and open/update automated Pull Request
+        if: steps.check.outputs.up_to_date == 'false' && steps.verify.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          NEW_COUNT: ${{ steps.check.outputs.new_count }}
+          NEW_OMNI_TESTS: ${{ steps.check.outputs.new_omni_tests }}
+        run: |
+          git push --force-with-lease origin "${BRANCH}"
+
+          EXISTING_PR="$(gh pr list --repo "${{ github.repository }}" --head "${BRANCH}" --base main --json number --jq '.[0].number // empty')"
+          DIFF_REPORT="$(node scripts/ci/check-upstream-diff.mjs)"
+
+          cat > pr-body.md <<EOF
+          ## Automated Upstream Sync (\`cloudspannerecosystem/spannercg@${UPSTREAM_SHA}\`)
+
+          Merged **${NEW_COUNT}** upstream commit(s) cleanly and passed \`npm run verify:fork\` (TypeScript surface conformance, \`<= 120\` LOC upstream diff budget, unit coverage, and PostgreSQL 19 integration gate).
+
+          ### Upstream Diff-Budget Summary
+          \`\`\`text
+          ${DIFF_REPORT}
+          \`\`\`
+
+          ### Upstream \`*-omni.test.ts\` Changes (Check Parity Matrix)
+          \`\`\`text
+          ${NEW_OMNI_TESTS:-None}
+          \`\`\`
+          > If new behavioral \`*-omni.test.ts\` suites appear above, port matching \`*-pg.test.ts\` suites per \`docs/postgres/UPSTREAM_SYNC_PLAYBOOK.md\` before or immediately after merging.
+          EOF
+
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --repo "${{ github.repository }}" --body-file pr-body.md
+            echo "Updated existing PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --repo "${{ github.repository }}" \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(upstream): sync cloudspannerecosystem/spannercg @ ${UPSTREAM_SHA}" \
+              --body-file pr-body.md
+          fi
+
+      - name: Open or update diagnostic Issue when AI reconciliation is required
+        if: steps.check.outputs.up_to_date == 'false' && steps.verify.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TAIL_LOG="$(tail -n 120 sync-verify.log || true)"
+          TITLE="Upstream sync requires AI reconciliation (${UPSTREAM_SHA})"
+
+          cat > issue-body.md <<EOF
+          Automated merge/verification of \`cloudspannerecosystem/spannercg@${UPSTREAM_SHA}\` failed in [workflow run](${RUN_URL}).
+
+          Follow **\`docs/postgres/UPSTREAM_SYNC_PLAYBOOK.md\`** in an AI agent session to reconcile conflicts or new \`SpannerStore\` / \`RegistryStore\` methods and run \`npm run verify:fork\`.
+
+          ### Failure Diagnostic Tail
+          \`\`\`text
+          ${TAIL_LOG}
+          \`\`\`
+          EOF
+
+          EXISTING_ISSUE="$(gh issue list --repo "${{ github.repository }}" --state open --search "Upstream sync requires AI reconciliation in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_ISSUE}" ]; then
+            gh issue comment "${EXISTING_ISSUE}" --repo "${{ github.repository }}" --body-file issue-body.md
+          else
+            gh issue create --repo "${{ github.repository }}" --title "${TITLE}" --body-file issue-body.md
+          fi
+          exit 1

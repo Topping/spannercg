@@ -1,0 +1,171 @@
+name: PostgreSQL Fork CI
+
+on:
+  push:
+    branches: [main, 'sync/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fork-guards-and-unit:
+    name: Diff Budget, Guards & Unit Coverage (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout fork with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream/main baseline for REQ-ISO-01 diff-budget check
+        run: |
+          git remote add upstream https://github.com/cloudspannerecosystem/spannercg.git
+          git remote set-url --push upstream DISABLED
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check plugin manifest synchronization
+        run: node scripts/sync-plugin-version.mjs --check
+
+      - name: Run build, upstream diff-budget check, & unit coverage suite
+        run: npm run verify:fork:unit
+
+  postgres-integration:
+    name: PostgreSQL Integration & Parity (PG ${{ matrix.pg_tag }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18: current AWS RDS latest production GA & Ubuntu 26.04 native version
+        # 19: newest upstream PostgreSQL major (released Nov 2026; AWS RDS Preview)
+        pg_tag: ['18-alpine', '19-alpine']
+    services:
+      postgres:
+        image: postgres:${{ matrix.pg_tag }}
+        env:
+          POSTGRES_USER: cg_admin
+          POSTGRES_PASSWORD: cg_ci_password
+          POSTGRES_DB: spannercg
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U cg_admin -d spannercg"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Enable optional built-in pg_trgm & tighten public schema privileges
+        env:
+          PGPASSWORD: cg_ci_password
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U cg_admin -d spannercg \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" \
+            -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC;"
+
+      - name: Run deterministic PostgreSQL suites + anti-skip pg-gate
+        env:
+          SPANNERCG_POSTGRES_URL: postgresql://cg_admin:cg_ci_password@127.0.0.1:5432/spannercg
+          SPANNERCG_PG_REQUIRED: '1'
+          GOOGLE_APPLICATION_CREDENTIALS: /nonexistent/spannercg-pg-no-adc.json
+        run: npm run test:pg
+
+      - name: Upload pg-results.json diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-diagnostics-${{ matrix.pg_tag }}
+          path: pg-results.json
+          if-no-files-found: ignore
+
+  pgbouncer-rds-proxy-compat:
+    name: Transaction Pooler / AWS RDS Proxy Equivalence (PgBouncer + PG 18)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start PostgreSQL 18 (:5433) + PgBouncer in transaction mode (:6432)
+        run: |
+          docker run -d --name cg-pg18 --network host \
+            -e POSTGRES_USER=cg_app \
+            -e POSTGRES_PASSWORD=cg_pool_password \
+            -e POSTGRES_DB=spannercg \
+            postgres:18-alpine -p 5433
+          for i in $(seq 1 30); do
+            if docker exec cg-pg18 pg_isready -U cg_app -d spannercg -p 5433 >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec cg-pg18 psql -U cg_app -d spannercg -p 5433 \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+          docker run -d --name cg-pgbouncer --network host \
+            -e DATABASE_URL="postgres://cg_app:cg_pool_password@127.0.0.1:5433/spannercg" \
+            -e LISTEN_ADDR=127.0.0.1 \
+            -e LISTEN_PORT=6432 \
+            -e POOL_MODE=transaction \
+            -e AUTH_TYPE=scram-sha-256 \
+            -e MAX_CLIENT_CONN=100 \
+            -e DEFAULT_POOL_SIZE=4 \
+            edoburu/pgbouncer:v1.24.1-p0
+          for i in $(seq 1 20); do
+            if PGPASSWORD=cg_pool_password psql -h 127.0.0.1 -p 6432 -U cg_app -d spannercg -c "SELECT 1" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run PostgreSQL suites through transaction-mode pooler
+        env:
+          SPANNERCG_POSTGRES_URL: postgresql://cg_app:cg_pool_password@127.0.0.1:6432/spannercg
+          SPANNERCG_PG_REQUIRED: '1'
+          GOOGLE_APPLICATION_CREDENTIALS: /nonexistent/spannercg-pg-no-adc.json
+        run: npm run test:pg
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker logs cg-pg18 > pg18.log 2>&1 || true
+          docker logs cg-pgbouncer > pgbouncer.log 2>&1 || true

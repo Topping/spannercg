@@ -23,6 +23,8 @@ export default defineConfig({
         'src/db/connection-profile.ts',
         'src/db/spanner-client.ts',
         'src/setup/omni.ts',
+        'src/backends/postgres/**/*.ts',
+        'src/setup/postgres.ts',
       ],
       thresholds: {
         perFile: true,
