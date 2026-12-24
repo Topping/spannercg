@@ -11,10 +11,13 @@
  *   2. 100% natural-key graph equivalence across all THREE representations:
  *        (a) Reference from-scratch local SQLite (`refDir/.spannercg/spannercg.db`),
  *        (b) Live PostgreSQL (`PostgresGraphStore` + `PostgresRegistryStore` via
- *            `sampledRowOracle` across all 6 data-plane tables & `dumpGraphForVerification()`),
- *        (c) Hydrated `--no-local-state` SQLite workspace materialized from PostgreSQL
- *            (byte-identical `scripts/dump-graph.mjs` across `nodes`, `edges`, `refs`, `files`
- *            + `sampledRowOracle` round-trip).
+ *            `sampledRowOracle` across all 6 data-plane tables, two-way registry
+ *            count & deleted-file purge checks, & `dumpGraphForVerification()`),
+ *        (c) Both product delta-hydrated `--no-local-state` scratch SQLite
+ *            (`hydrateScratchFromRemote` + `sync` + `hydrateDirtyFilesForPush`)
+ *            AND a full whole-graph SQLite mirror reconstructed via PostgreSQL
+ *            store read APIs (byte-identical `scripts/dump-graph.mjs` across
+ *            `nodes`, `edges`, `refs`, `files` + `sampledRowOracle` round-trip).
  *   3. `SPANNERCG_NO_SEARCH_SHIM=1` server-side `tsvector` (`ts_rank_cd`) +
  *      `pg_trgm`-accelerated `LIKE` substring + fuzzy fallback parity vs default
  *      `SearchShim` across exact, prefix, mid-identifier substring, fuzzy, and
@@ -34,7 +37,7 @@ import { types as pgGlobalTypes } from 'pg';
 import { CodeGraph } from '../src/index';
 import { comparePgCCollation } from '../src/backends/postgres/postgres-graph-store';
 import { quotePgSchema, toPgRegistrySchema } from '../src/backends/postgres/pg-ident';
-import { closeAllPostgresPools } from '../src/backends/postgres/pg-pool';
+import { closeAllPostgresPools, getSharedPostgresPool } from '../src/backends/postgres/pg-pool';
 import { compareEdgesCanonical } from '../src/db/driver';
 import { QueryBuilder } from '../src/db/queries';
 import { hydrateDirtyFilesForPush, hydrateScratchFromRemote } from '../src/db/spanner-hydrate';
@@ -42,6 +45,7 @@ import { SpannerStore } from '../src/db/spanner-store';
 import { createDatabase } from '../src/db/sqlite-adapter';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { RegistryStore } from '../src/registry/registry-store';
+import { parseScipSymbol } from '../src/registry/symbol-parser';
 import {
   createRowOracleQueryFn,
   createScopedPgPool,
@@ -121,11 +125,15 @@ const SCIP_SYMS = {
     'scip-typescript npm acme-parity 1.0.0 src/payments/`processor.ts`/processCheckout().',
   auditHookFuture:
     'scip-typescript npm acme-parity 1.0.0 src/payments/`audit_hook.ts`/auditHookFuture().',
+  legacyV1Charge:
+    'scip-typescript npm acme-parity 1.0.0 src/payments/`legacy.ts`/deprecatedV1Charge().',
   // External dependency symbols (no definition in this repo -> populates scip_ext_refs & symbol_refs!)
   extStripeCharge:
     'scip-typescript npm stripe-sdk 14.2.0 `index.d.ts`/externalStripeCharge().',
   extStripeRefund:
     'scip-typescript npm stripe-sdk 14.2.0 `index.d.ts`/externalStripeRefund().',
+  extLegacyGateway:
+    'scip-typescript npm legacy-pay 0.9.0 `index.d.ts`/legacyExternalCharge().',
 };
 
 function writeFixtureV1(root: string): string {
@@ -153,7 +161,8 @@ function writeFixtureV1(root: string): string {
       'export class StripePaymentGateway implements PaymentGateway {',
       '  async authorize(amountCents: number, currency: string): Promise<string> {',
       '    const formatted = formatMoney(amountCents);',
-      '    externalStripeCharge(formatted, currency);',
+      '    const feeFormatted = formatMoney(25);',
+      '    externalStripeCharge(formatted, feeFormatted, currency);',
       '    return `${currency}:${formatted}`;',
       '  }',
       '}',
@@ -181,6 +190,7 @@ function writeFixtureV1(root: string): string {
     path.join(root, 'src', 'payments', 'legacy.ts'),
     [
       'export function deprecatedV1Charge(cents: number): number {',
+      '  legacyExternalCharge(cents);',
       '  return cents;',
       '}',
       '',
@@ -249,7 +259,12 @@ function writeFixtureV1(root: string): string {
       scipOcc(1, SCIP_SYMS.stripeGatewayClass, 1, 13, 33),
       scipOcc(2, SCIP_SYMS.stripeGatewayAuthorize, 1, 8, 17),
       scipOcc(3, SCIP_SYMS.formatMoney, 0, 22, 33),
-      scipOcc(4, SCIP_SYMS.extStripeCharge, 0, 4, 24),
+      scipOcc(4, SCIP_SYMS.formatMoney, 0, 25, 36),
+      scipOcc(5, SCIP_SYMS.extStripeCharge, 0, 4, 24),
+    ]),
+    scipDoc('src/payments/legacy.ts', [
+      scipOcc(0, SCIP_SYMS.legacyV1Charge, 1, 16, 34),
+      scipOcc(1, SCIP_SYMS.extLegacyGateway, 0, 2, 22),
     ]),
     scipDoc('src/payments/processor.ts', [
       scipOcc(2, SCIP_SYMS.processCheckout, 1, 22, 37),
@@ -280,7 +295,7 @@ function applyMutationV2(root: string): string {
     ].join('\n')
   );
 
-  // 2. Update `src/payments/gateway.ts` with new `refund` method + external SCIP ref
+  // 2. Update `src/payments/gateway.ts` with new `refund` method + parallel call tie-breaks + external SCIP ref
   fs.writeFileSync(
     path.join(root, 'src', 'payments', 'gateway.ts'),
     [
@@ -289,12 +304,14 @@ function applyMutationV2(root: string): string {
       'export class StripePaymentGateway implements PaymentGateway {',
       '  async authorize(amountCents: number, currency: string): Promise<string> {',
       '    const formatted = formatMoney(amountCents);',
-      '    externalStripeCharge(formatted, currency);',
+      '    const feeFormatted = formatMoney(25);',
+      '    externalStripeCharge(formatted, feeFormatted, currency);',
       '    return `${currency}:${formatted}`;',
       '  }',
       '  async refund(txId: string, amountCents: number): Promise<boolean> {',
       '    const formatted = formatMoney(amountCents);',
-      '    externalStripeRefund(txId, formatted);',
+      '    const refundFee = formatMoney(10);',
+      '    externalStripeRefund(txId, formatted, refundFee);',
       '    return txId.length > 0;',
       '  }',
       '}',
@@ -364,10 +381,12 @@ function applyMutationV2(root: string): string {
       scipOcc(2, SCIP_SYMS.stripeGatewayClass, 1, 13, 33),
       scipOcc(3, SCIP_SYMS.stripeGatewayAuthorize, 1, 8, 17),
       scipOcc(4, SCIP_SYMS.formatMoney, 0, 22, 33),
-      scipOcc(5, SCIP_SYMS.extStripeCharge, 0, 4, 24),
-      scipOcc(8, SCIP_SYMS.stripeGatewayRefund, 1, 8, 14),
-      scipOcc(9, SCIP_SYMS.formatMoney, 0, 22, 33),
-      scipOcc(10, SCIP_SYMS.extStripeRefund, 0, 4, 24),
+      scipOcc(5, SCIP_SYMS.formatMoney, 0, 25, 36),
+      scipOcc(6, SCIP_SYMS.extStripeCharge, 0, 4, 24),
+      scipOcc(9, SCIP_SYMS.stripeGatewayRefund, 1, 8, 14),
+      scipOcc(10, SCIP_SYMS.formatMoney, 0, 22, 33),
+      scipOcc(11, SCIP_SYMS.formatMoney, 0, 22, 33),
+      scipOcc(12, SCIP_SYMS.extStripeRefund, 0, 4, 24),
     ]),
     scipDoc('src/payments/audit_hook.ts', [
       scipOcc(0, SCIP_SYMS.auditHookFuture, 1, 16, 31),
@@ -398,6 +417,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
   });
 
   afterAll(async () => {
+    if (!pgEnv) return;
     const gCleanup = SpannerStore.open({
       backend: 'postgres',
       instance: 'postgres',
@@ -417,7 +437,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
     await rCleanup.close().catch(() => undefined);
 
     await closeAllPostgresPools();
-    await pgEnv?.stop();
+    await pgEnv.stop();
   });
 
   it('achieves 100% triple-oracle equivalence (local SQLite <-> PostgreSQL <-> hydrated SQLite), server-side search parity, canonical edge ordering, and BIGINT JS number fidelity', async () => {
@@ -557,8 +577,9 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
       const shaV2 = git(repoDir, 'rev-parse', 'HEAD');
 
       // Exercise in-process `hydrateScratchFromRemote` + `eCg.sync` + `hydrateDirtyFilesForPush`
-      // on an isolated `--no-local-state` copy BEFORE running the CLI stateless sync so we inspect
-      // the delta-hydration pull counters directly against v1 PostgreSQL state!
+      // on an isolated `--no-local-state` copy BEFORE running the CLI stateless sync so we verify
+      // BOTH the delta-hydration pull counters AND natural-key row equality of the product-hydrated
+      // scratch SQLite DB against the from-scratch reference SQLite DB (`refDir`)!
       fs.cpSync(repoDir, deltaHydDir, { recursive: true });
       const deltaCg = await CodeGraph.init(deltaHydDir, { index: false });
       const preSyncStore = SpannerStore.open({
@@ -567,8 +588,22 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         database: graphSchema,
         postgresUrl: pgEnv.appUrl,
       });
+      let hydratedScopePaths: string[] = [];
+      let productHydratedFiles: string[] = [];
+      let productHydratedNodes: string[] = [];
+      let productHydratedEdges: string[] = [];
+      let productHydratedRefs: string[] = [];
       try {
         const deltaQb = (deltaCg as unknown as { queries: QueryBuilder }).queries;
+        const deltaRaw = (
+          deltaQb as unknown as {
+            db: {
+              prepare(sql: string): {
+                all(...a: unknown[]): Array<Record<string, unknown>>;
+              };
+            };
+          }
+        ).db;
         const hydStats = await hydrateScratchFromRemote({
           queries: deltaQb,
           store: preSyncStore,
@@ -586,7 +621,53 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         expect(hydStats.pulledRefs).toBeGreaterThan(0); // `auditHookFuture` retry ref pulled!
 
         await deltaCg.sync({ scipIndexPath: path.join(deltaHydDir, 'index.scip') });
+        const dirtyFilesBeforeCompletion = JSON.parse(
+          deltaQb.getMetadata('push_dirty_files') ?? '[]'
+        ) as string[];
         await hydrateDirtyFilesForPush({ queries: deltaQb, store: preSyncStore });
+
+        // Capture natural-key rows from the product-hydrated scratch SQLite DB across the full
+        // file inventory and all hydrated/changed/added/dirty-rebound files:
+        hydratedScopePaths = [
+          ...new Set([
+            ...hydStats.changed,
+            'src/payments/audit_hook.ts',
+            'go/ledger/audit.go',
+            ...dirtyFilesBeforeCompletion,
+          ]),
+        ].sort();
+        const ph = hydratedScopePaths.map(() => '?').join(',');
+
+        productHydratedFiles = deltaRaw
+          .prepare('SELECT path, language FROM files ORDER BY path')
+          .all()
+          .map((r) => JSON.stringify(r));
+        productHydratedNodes = deltaRaw
+          .prepare(
+            `SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line
+             FROM nodes WHERE file_path IN (${ph})
+             ORDER BY file_path, start_line, kind, name`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
+        productHydratedEdges = deltaRaw
+          .prepare(
+            `SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt,
+                    e.kind AS kind, e.line AS line, COALESCE(e.provenance,'') AS prov
+             FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+             WHERE s.file_path IN (${ph})
+             ORDER BY src, tgt, kind, line, prov`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
+        productHydratedRefs = deltaRaw
+          .prepare(
+            `SELECT from_node_id, reference_name, reference_kind, line, col, file_path, status, name_tail
+             FROM unresolved_refs WHERE file_path IN (${ph})
+             ORDER BY file_path, line, col, reference_name`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
       } finally {
         await preSyncStore.close();
         deltaCg.destroy();
@@ -613,6 +694,9 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
       const refCg = await CodeGraph.init(refDir, { index: false });
       let refRawNodes: string[] = [];
       let refRawEdges: string[] = [];
+      let expectedRegFilesCount = 0;
+      let expectedSymbolDefsCount = 0;
+      let expectedSymbolRefsCount = 0;
       try {
         await refCg.indexAll({ scipIndexPath: path.join(refDir, 'index.scip') });
         const refQb = (refCg as unknown as { queries: QueryBuilder }).queries;
@@ -635,6 +719,65 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
           )
           .all()
           .map((r) => JSON.stringify(r));
+
+        // Verify product-hydrated `--no-local-state` scratch SQLite (`hydrateScratchFromRemote` +
+        // `sync` + `hydrateDirtyFilesForPush`) matches reference SQLite 100% across its hydrated scope!
+        const ph = hydratedScopePaths.map(() => '?').join(',');
+        const refScopeFiles = refRaw
+          .prepare('SELECT path, language FROM files ORDER BY path')
+          .all()
+          .map((r) => JSON.stringify(r));
+        const refScopeNodes = refRaw
+          .prepare(
+            `SELECT id, kind, name, qualified_name, file_path, language, start_line, end_line
+             FROM nodes WHERE file_path IN (${ph})
+             ORDER BY file_path, start_line, kind, name`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
+        const refScopeEdges = refRaw
+          .prepare(
+            `SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt,
+                    e.kind AS kind, e.line AS line, COALESCE(e.provenance,'') AS prov
+             FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+             WHERE s.file_path IN (${ph})
+             ORDER BY src, tgt, kind, line, prov`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
+        const refScopeRefs = refRaw
+          .prepare(
+            `SELECT from_node_id, reference_name, reference_kind, line, col, file_path, status, name_tail
+             FROM unresolved_refs WHERE file_path IN (${ph})
+             ORDER BY file_path, line, col, reference_name`
+          )
+          .all(...hydratedScopePaths)
+          .map((r) => JSON.stringify(r));
+
+        expect(productHydratedFiles).toEqual(refScopeFiles);
+        expect(productHydratedNodes).toEqual(refScopeNodes);
+        expect(productHydratedEdges).toEqual(refScopeEdges);
+        expect(productHydratedRefs).toEqual(refScopeRefs);
+
+        // Compute exact expected PostgreSQL registry row counts from reference SQLite
+        expectedRegFilesCount = refScopeFiles.length;
+        const dedupDefs = new Set<string>();
+        for (const d of refRaw
+          .prepare('SELECT file_path, symbol_full FROM scip_defs')
+          .all() as Array<{ file_path: string; symbol_full: string }>) {
+          const parsed = parseScipSymbol(d.symbol_full);
+          if (parsed) dedupDefs.add(`${d.file_path}\0${parsed.symbolNorm}`);
+        }
+        expectedSymbolDefsCount = dedupDefs.size;
+
+        const dedupRefs = new Set<string>();
+        for (const r of refRaw
+          .prepare('SELECT file_path, symbol_full, edge_kind FROM scip_ext_refs')
+          .all() as Array<{ file_path: string; symbol_full: string; edge_kind: string }>) {
+          const parsed = parseScipSymbol(r.symbol_full);
+          if (parsed) dedupRefs.add(`${r.file_path}\0${parsed.symbolNorm}\0${r.edge_kind}`);
+        }
+        expectedSymbolRefsCount = dedupRefs.size;
       } finally {
         refCg.destroy();
       }
@@ -662,6 +805,44 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         seed: 20260202,
       });
 
+      // Two-way registry row-count parity + explicit deleted-file (`legacy.ts`) purge proof!
+      const v2RegAndPurgeCheck = await oraclePool.query<{
+        reg_files: number;
+        sym_defs: number;
+        sym_refs: number;
+        legacy_files: number;
+        legacy_contents: number;
+        legacy_nodes: number;
+        legacy_reg_files: number;
+        legacy_sym_defs: number;
+        legacy_sym_refs: number;
+      }>(
+        `SELECT
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.registry_files WHERE repo_id = $1) AS reg_files,
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.symbol_defs WHERE repo_id = $1) AS sym_defs,
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.symbol_refs WHERE repo_id = $1) AS sym_refs,
+           (SELECT COUNT(*) FROM ${quotePgSchema(graphSchema)}.files WHERE path LIKE '%legacy.ts%') AS legacy_files,
+           (SELECT COUNT(*) FROM ${quotePgSchema(graphSchema)}.file_contents WHERE path LIKE '%legacy.ts%') AS legacy_contents,
+           (SELECT COUNT(*) FROM ${quotePgSchema(graphSchema)}.nodes WHERE file_path LIKE '%legacy.ts%') AS legacy_nodes,
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.registry_files WHERE repo_id = $1 AND file_path LIKE '%legacy.ts%') AS legacy_reg_files,
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.symbol_defs WHERE repo_id = $1 AND file_path LIKE '%legacy.ts%') AS legacy_sym_defs,
+           (SELECT COUNT(*) FROM ${quotePgSchema(regPgSchema)}.symbol_refs WHERE repo_id = $1 AND file_path LIKE '%legacy.ts%') AS legacy_sym_refs`,
+        [repoId]
+      );
+      const v2Check = v2RegAndPurgeCheck.rows[0]!;
+      expect(expectedRegFilesCount).toBe(8);
+      expect(expectedSymbolDefsCount).toBeGreaterThan(0);
+      expect(expectedSymbolRefsCount).toBeGreaterThan(0);
+      expect(v2Check.reg_files).toBe(expectedRegFilesCount);
+      expect(v2Check.sym_defs).toBe(expectedSymbolDefsCount);
+      expect(v2Check.sym_refs).toBe(expectedSymbolRefsCount);
+      expect(v2Check.legacy_files).toBe(0);
+      expect(v2Check.legacy_contents).toBe(0);
+      expect(v2Check.legacy_nodes).toBe(0);
+      expect(v2Check.legacy_reg_files).toBe(0);
+      expect(v2Check.legacy_sym_defs).toBe(0);
+      expect(v2Check.legacy_sym_refs).toBe(0);
+
       // Verify registry metadata tracks v2 git HEAD with zero active writer lock
       const regStore = RegistryStore.open({
         backend: 'postgres',
@@ -679,7 +860,11 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         await regStore.close();
       }
 
-      // Representation C: Hydrated `--no-local-state` SQLite workspace reconstructed 100% from PostgreSQL
+      // Representation C: Full whole-graph SQLite mirror reconstructed via PostgreSQL store
+      // read APIs (`getAllFiles`, `getNodesByFilePaths`, `getEdgesBySourceFiles`, plus
+      // `unresolved_refs`, `symbol_defs`, and `symbol_refs`) for byte-identical `dump-graph.mjs`
+      // and `sampledRowOracle` round-trip verification (complementing the product delta-hydrated
+      // scratch SQLite verification above):
       fs.mkdirSync(path.join(hydratedDir, '.spannercg'), { recursive: true });
       const hydratedDbPath = path.join(hydratedDir, '.spannercg', 'spannercg.db');
       const { db: hydratedSqlite } = createDatabase(hydratedDbPath);
@@ -819,11 +1004,54 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
       });
 
       // ── 4. `SPANNERCG_NO_SEARCH_SHIM=1` Server-Side Search Fallback Parity ─
-      expect(await shimStore.hasSearchShim()).toBe(true);
+      // IMPORTANT: `PostgresGraphStore.shimQB()` reads `process.env.SPANNERCG_NO_SEARCH_SHIM`
+      // dynamically on every search call. Run ALL `shimStore` queries sequentially while
+      // `SPANNERCG_NO_SEARCH_SHIM` is explicitly unset FIRST, and ONLY THEN set
+      // `SPANNERCG_NO_SEARCH_SHIM = '1'` to run `noShimStore` queries sequentially!
+      const parityQueries = [
+        'StripePaymentGateway',
+        'FraudScorer',
+        'RecordLedgerEntry',
+        'auditHookFuture',
+        'authorize',
+        'clamp_risk',
+        'AuditLedger',
+        // Mid-identifier substrings (0 FTS hits -> `searchNodesLike` `name_lower LIKE` / `pg_trgm`)
+        'ipePaymentGate',
+        'raudScor',
+        'ecordLedgerEnt',
+        'amp_risk_sco',
+        // Fuzzy 1-edit typo (0 FTS & 0 LIKE hits -> `searchNodesFuzzy`)
+        'FraudScorar',
+        // Filter-qualified queries
+        'lang:python FraudScorer',
+        'lang:go RecordLedgerEntry',
+        'kind:interface PaymentGateway',
+        'path:payments StripePaymentGateway',
+      ];
+      const multiQueries = ['StripePaymentGateway', 'raudScor', 'AuditLedgerBatch'];
+      const exactNames = ['StripePaymentGateway', 'FraudScorer', 'ValidateAmount'];
+      const lowerNames = ['fraudscorer', 'validateamount'];
 
       const savedNoShim = process.env.SPANNERCG_NO_SEARCH_SHIM;
-      process.env.SPANNERCG_NO_SEARCH_SHIM = '1';
       try {
+        // Phase 4A: `SPANNERCG_NO_SEARCH_SHIM` explicitly unset -> genuine `SearchShim` FTS5 path
+        delete process.env.SPANNERCG_NO_SEARCH_SHIM;
+        expect(process.env.SPANNERCG_NO_SEARCH_SHIM).toBeUndefined();
+        expect(await shimStore.hasSearchShim()).toBe(true);
+
+        const shimByQuery = new Map<string, Awaited<ReturnType<SpannerStore['searchNodes']>>>();
+        for (const qStr of parityQueries) {
+          shimByQuery.set(qStr, await shimStore.searchNodes(qStr, { limit: 10 }));
+        }
+        const shimMulti = await shimStore.searchNodesMulti(multiQueries, { limit: 5 });
+        const shimExact = await shimStore.findNodesByExactName(exactNames);
+        const shimSub = await shimStore.findNodesByNameSubstring('Ledger');
+        const shimLower = await shimStore.getNodesByLowerNames(lowerNames);
+        expect(await shimStore.hasSearchShim()).toBe(true);
+
+        // Phase 4B: `SPANNERCG_NO_SEARCH_SHIM = '1'` -> genuine PostgreSQL server-side search path
+        process.env.SPANNERCG_NO_SEARCH_SHIM = '1';
         noShimStore = SpannerStore.open({
           backend: 'postgres',
           instance: 'postgres',
@@ -832,38 +1060,22 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         });
         expect(await noShimStore.hasSearchShim()).toBe(false);
 
-        // Representative queries across exact, prefix tsvector, mid-identifier pg_trgm LIKE,
-        // fuzzy edit-distance, and lang:/kind:/path: filter directives across TS + Python + Go:
-        const parityQueries = [
-          'StripePaymentGateway',
-          'FraudScorer',
-          'RecordLedgerEntry',
-          'auditHookFuture',
-          'authorize',
-          'clamp_risk',
-          'AuditLedger',
-          // Mid-identifier substrings (0 FTS hits -> `searchNodesLike` `name_lower LIKE` / `pg_trgm`)
-          'ipePaymentGate',
-          'raudScor',
-          'ecordLedgerEnt',
-          'amp_risk_sco',
-          // Fuzzy 1-edit typo (0 FTS & 0 LIKE hits -> `searchNodesFuzzy`)
-          'FraudScorar',
-          // Filter-qualified queries
-          'lang:python FraudScorer',
-          'lang:go RecordLedgerEntry',
-          'kind:interface PaymentGateway',
-          'path:payments StripePaymentGateway',
-        ];
-
+        const pgByQuery = new Map<string, Awaited<ReturnType<SpannerStore['searchNodes']>>>();
         for (const qStr of parityQueries) {
-          const [shimHits, pgServerHits] = await Promise.all([
-            shimStore.searchNodes(qStr, { limit: 10 }),
-            noShimStore.searchNodes(qStr, { limit: 10 }),
-          ]);
+          pgByQuery.set(qStr, await noShimStore.searchNodes(qStr, { limit: 10 }));
+        }
+        const pgMulti = await noShimStore.searchNodesMulti(multiQueries, { limit: 5 });
+        const pgExact = await noShimStore.findNodesByExactName(exactNames);
+        const pgSub = await noShimStore.findNodesByNameSubstring('Ledger');
+        const pgLower = await noShimStore.getNodesByLowerNames(lowerNames);
+        expect(await noShimStore.hasSearchShim()).toBe(false);
+
+        // Phase 4C: Compare genuine `SearchShim` results against genuine PostgreSQL server-side results
+        for (const qStr of parityQueries) {
+          const shimHits = shimByQuery.get(qStr) ?? [];
+          const pgServerHits = pgByQuery.get(qStr) ?? [];
           expect(shimHits.length, `non-empty SearchShim hits for "${qStr}"`).toBeGreaterThan(0);
           expect(pgServerHits.length, `non-empty PG server hits for "${qStr}"`).toBeGreaterThan(0);
-          // Top primary hit and matched symbol ID set agree!
           expect(pgServerHits[0]!.node.id, `top hit parity for "${qStr}"`).toBe(
             shimHits[0]!.node.id
           );
@@ -873,40 +1085,17 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
           ).toEqual(shimHits.map((r) => r.node.id).sort());
         }
 
-        // Batch & exact/substring search API parity under SPANNERCG_NO_SEARCH_SHIM=1
-        const multiQueries = ['StripePaymentGateway', 'raudScor', 'AuditLedgerBatch'];
-        const [shimMulti, pgMulti] = await Promise.all([
-          shimStore.searchNodesMulti(multiQueries, { limit: 5 }),
-          noShimStore.searchNodesMulti(multiQueries, { limit: 5 }),
-        ]);
         for (const mq of multiQueries) {
           expect((pgMulti.get(mq) ?? []).map((r) => r.node.id)).toEqual(
             (shimMulti.get(mq) ?? []).map((r) => r.node.id)
           );
         }
 
-        const [shimExact, pgExact] = await Promise.all([
-          shimStore.findNodesByExactName(['StripePaymentGateway', 'FraudScorer', 'ValidateAmount']),
-          noShimStore.findNodesByExactName([
-            'StripePaymentGateway',
-            'FraudScorer',
-            'ValidateAmount',
-          ]),
-        ]);
         expect(pgExact.map((r) => r.node.id).sort()).toEqual(
           shimExact.map((r) => r.node.id).sort()
         );
-
-        const [shimSub, pgSub] = await Promise.all([
-          shimStore.findNodesByNameSubstring('Ledger'),
-          noShimStore.findNodesByNameSubstring('Ledger'),
-        ]);
         expect(pgSub.map((r) => r.node.id).sort()).toEqual(shimSub.map((r) => r.node.id).sort());
 
-        const [shimLower, pgLower] = await Promise.all([
-          shimStore.getNodesByLowerNames(['fraudscorer', 'validateamount']),
-          noShimStore.getNodesByLowerNames(['fraudscorer', 'validateamount']),
-        ]);
         expect([...pgLower.keys()].sort()).toEqual([...shimLower.keys()].sort());
         for (const k of shimLower.keys()) {
           expect((pgLower.get(k) ?? []).map((n) => n.id).sort()).toEqual(
@@ -922,8 +1111,12 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
       const allNodeIds = await shimStore.getAllNodeIds();
       expect(allNodeIds.length).toBeGreaterThan(12);
 
-      // Every single node's outgoing & incoming edges must satisfy `compareEdgesCanonical`
+      // Every single node's outgoing & incoming edges must satisfy `compareEdgesCanonical`,
+      // AND the real indexed graph must exercise genuine tie-break pairs (same `(kind, endpoint)`
+      // differing in `line_key`/`col_key`, plus same `kind` differing in `endpoint`)!
       let totalVerifiedEdges = 0;
+      let sameKindDiffEndpointPairs = 0;
+      let tieBreakPairsSeen = 0;
       for (const nid of allNodeIds) {
         const [outEdges, inEdges] = await Promise.all([
           shimStore.getOutgoingEdges(nid),
@@ -933,9 +1126,39 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
 
         const expectedOut = [...outEdges].sort((a, b) => compareEdgesCanonical(a, b, 'target'));
         expect(outEdges).toEqual(expectedOut);
+        for (let i = 1; i < outEdges.length; i++) {
+          const prev = outEdges[i - 1]!;
+          const curr = outEdges[i]!;
+          if (prev.kind === curr.kind && prev.target !== curr.target) {
+            sameKindDiffEndpointPairs++;
+          }
+          if (
+            prev.kind === curr.kind &&
+            prev.target === curr.target &&
+            ((prev.line ?? -1) !== (curr.line ?? -1) ||
+              (prev.column ?? -1) !== (curr.column ?? -1))
+          ) {
+            tieBreakPairsSeen++;
+          }
+        }
 
         const expectedIn = [...inEdges].sort((a, b) => compareEdgesCanonical(a, b, 'source'));
         expect(inEdges).toEqual(expectedIn);
+        for (let i = 1; i < inEdges.length; i++) {
+          const prev = inEdges[i - 1]!;
+          const curr = inEdges[i]!;
+          if (prev.kind === curr.kind && prev.source !== curr.source) {
+            sameKindDiffEndpointPairs++;
+          }
+          if (
+            prev.kind === curr.kind &&
+            prev.source === curr.source &&
+            ((prev.line ?? -1) !== (curr.line ?? -1) ||
+              (prev.column ?? -1) !== (curr.column ?? -1))
+          ) {
+            tieBreakPairsSeen++;
+          }
+        }
 
         for (const e of [...outEdges, ...inEdges]) {
           if (e.line !== undefined) {
@@ -951,6 +1174,8 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         }
       }
       expect(totalVerifiedEdges).toBeGreaterThan(16);
+      expect(sameKindDiffEndpointPairs).toBeGreaterThan(0);
+      expect(tieBreakPairsSeen).toBeGreaterThan(0);
 
       // Batched multi-anchor edge queries also preserve canonical ordering per anchor
       const sortedIds = [...allNodeIds].sort(comparePgCCollation);
@@ -1015,7 +1240,10 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         expect(typeof pc.count).toBe('number');
       }
 
-      const rawBigintProbe = await oraclePool.query<{
+      // Execute raw SQL BIGINT / COUNT(*) OID 20 probe through the PRODUCT pool
+      // (`getSharedPostgresPool` from `src/backends/postgres/pg-pool.ts`)!
+      const productPool = getSharedPostgresPool(pgEnv.appUrl);
+      const rawBigintProbe = await productPool.query<{
         node_cnt: number;
         max_line: number;
         writer_epoch: number;
@@ -1029,10 +1257,15 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         [repoId]
       );
       const probeRow = rawBigintProbe.rows[0]!;
-      expect(typeof probeRow.node_cnt).toBe('number');
-      expect(typeof probeRow.max_line).toBe('number');
-      expect(typeof probeRow.writer_epoch).toBe('number');
-      expect(typeof probeRow.occ_sum).toBe('number');
+      for (const numVal of [
+        probeRow.node_cnt,
+        probeRow.max_line,
+        probeRow.writer_epoch,
+        probeRow.occ_sum,
+      ]) {
+        expect(typeof numVal).toBe('number');
+        expect(Number.isSafeInteger(numVal)).toBe(true);
+      }
       expect(probeRow.writer_epoch).toBe(2);
       expect(probeRow.occ_sum).toBeGreaterThan(0);
 

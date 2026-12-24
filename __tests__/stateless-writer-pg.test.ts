@@ -189,6 +189,8 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (xdgHome) fs.rmSync(xdgHome, { recursive: true, force: true });
+  if (!pgEnv) return;
   for (const schema of createdGraphSchemas) {
     const st = SpannerStore.open({
       backend: 'postgres',
@@ -210,8 +212,7 @@ afterAll(async () => {
     await reg.close().catch(() => undefined);
   }
   await closeAllPostgresPools();
-  await pgEnv?.stop();
-  if (xdgHome) fs.rmSync(xdgHome, { recursive: true, force: true });
+  await pgEnv.stop();
 });
 
 describePg('stateless writer against live PostgreSQL (integration)', () => {

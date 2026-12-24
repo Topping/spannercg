@@ -179,6 +179,9 @@ describePg('stored source bodies over live PostgreSQL', () => {
       else process.env[k] = saved[k];
     }
     __clearAttachCachesForTests();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    if (xdgHome) fs.rmSync(xdgHome, { recursive: true, force: true });
+    if (!pgEnv) return;
 
     for (const schema of createdGraphSchemas) {
       const st = SpannerStore.open({
@@ -200,9 +203,7 @@ describePg('stored source bodies over live PostgreSQL', () => {
     await regCleanup.close().catch(() => undefined);
 
     await closeAllPostgresPools();
-    await pgEnv?.stop();
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
-    if (xdgHome) fs.rmSync(xdgHome, { recursive: true, force: true });
+    await pgEnv.stop();
   }, 60_000);
 
   it('the committed spannercg.json still carries only identity — coordinates never touch the repo', () => {

@@ -119,6 +119,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (!pgEnv) return;
   for (const schema of createdGraphSchemas) {
     const st = SpannerStore.open({
       backend: 'postgres',
@@ -140,7 +141,7 @@ afterAll(async () => {
     await reg.close().catch(() => undefined);
   }
   await closeAllPostgresPools();
-  await pgEnv?.stop();
+  await pgEnv.stop();
 });
 
 describePg('sync --scip against live PostgreSQL (integration)', () => {

@@ -1472,17 +1472,35 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     const { kinds, languages, limit = 100, offset = 0 } = options;
     const clean = stripNullBytes(query);
 
-    // Extract contiguous Unicode letter/number lexemes (strictly disjoint from
-    // tsquery operators `& | ! ( ) : * < > ' \`) and quote each as `'token':*`.
-    const tokens = clean
-      .replace(/::/g, ' ')
-      .split(/[^\p{L}\p{N}]+/u)
-      .map((t) => t.trim().toLowerCase())
-      .filter((t) => t.length > 0 && !/^(?:and|or|not|near)$/i.test(t));
+    // Mirror SQLite FTS5 `searchNodesFTS` (`"${term}"*` joined by `OR` across
+    // whitespace terms): split on whitespace (and `::`) first, then join intra-term
+    // Unicode letter/number lexemes (e.g. snake_case `clamp_risk`) as an adjacent
+    // phrase prefix `('clamp' <-> 'risk':*)` so underscore-joined terms do not
+    // widen into an unanchored `'clamp':* | 'risk':*` union.
+    const termExprs: string[] = [];
+    for (const rawTerm of clean.replace(/::/g, ' ').split(/\s+/)) {
+      if (!rawTerm) continue;
+      const subTokens = rawTerm
+        .split(/[^\p{L}\p{N}]+/u)
+        .map((t) => t.trim().toLowerCase())
+        .filter((t) => t.length > 0);
+      if (subTokens.length === 0) continue;
+      if (subTokens.length === 1 && /^(?:and|or|not|near)$/i.test(subTokens[0]!)) {
+        continue;
+      }
+      if (subTokens.length === 1) {
+        termExprs.push(`'${subTokens[0]!}':*`);
+      } else {
+        const phrase = subTokens
+          .map((tok, idx) => (idx === subTokens.length - 1 ? `'${tok}':*` : `'${tok}'`))
+          .join(' <-> ');
+        termExprs.push(`(${phrase})`);
+      }
+    }
 
-    if (tokens.length === 0) return [];
+    if (termExprs.length === 0) return [];
 
-    const tsQueryExpr = [...new Set(tokens)].map((t) => `'${t}':*`).join(' | ');
+    const tsQueryExpr = [...new Set(termExprs)].join(' | ');
     const ftsLimit = Math.max(Math.trunc(limit) * 5, 100);
     const kindArr = kinds && kinds.length > 0 ? kinds : null;
     const langArr = languages && languages.length > 0 ? languages : null;

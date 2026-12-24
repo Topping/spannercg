@@ -129,18 +129,21 @@ jobs:
       - name: Start PostgreSQL 18 (:5433) + PgBouncer in transaction mode (:6432)
         run: |
           docker run -d --name cg-pg18 --network host \
-            -e POSTGRES_USER=cg_app \
-            -e POSTGRES_PASSWORD=cg_pool_password \
+            -e POSTGRES_USER=cg_admin \
+            -e POSTGRES_PASSWORD=cg_admin_password \
             -e POSTGRES_DB=spannercg \
             postgres:18-alpine -p 5433
           for i in $(seq 1 30); do
-            if docker exec cg-pg18 pg_isready -U cg_app -d spannercg -p 5433 >/dev/null 2>&1; then
+            if docker exec cg-pg18 pg_isready -U cg_admin -d spannercg -p 5433 >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          docker exec cg-pg18 psql -U cg_app -d spannercg -p 5433 \
-            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+          docker exec cg-pg18 psql -U cg_admin -d spannercg -p 5433 \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" \
+            -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC;" \
+            -c "CREATE ROLE cg_app LOGIN PASSWORD 'cg_pool_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;" \
+            -c "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE spannercg TO cg_app;"
           docker run -d --name cg-pgbouncer --network host \
             -e DATABASE_URL="postgres://cg_app:cg_pool_password@127.0.0.1:5433/spannercg" \
             -e LISTEN_ADDR=127.0.0.1 \

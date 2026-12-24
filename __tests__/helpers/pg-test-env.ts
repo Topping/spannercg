@@ -103,6 +103,22 @@ export interface PgTestEnvironment {
 let activeEnvPromise: Promise<PgTestEnvironment> | null = null;
 let ephemeralCleanup: (() => void) | null = null;
 
+async function closeSharedPoolsBounded(timeoutMs = 3_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      import('../../src/backends/postgres/pg-pool').then((m) => m.closeAllPostgresPools()),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    /* best-effort pool drain */
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 // Registered at module import time so Vitest's LIFO `afterAll` stack executes
 // this LAST after all `describePg` / file-level `afterAll` teardown hooks finish.
 afterAll(async () => {
@@ -199,7 +215,11 @@ export function createScopedPgPool(
     ...(opts.ssl !== undefined ? { ssl: opts.ssl } : {}),
   };
 
-  return new Pool(cfg);
+  const pool = new Pool(cfg);
+  pool.on('error', () => {
+    /* ignore idle-client socket disconnects during pg_ctl immediate stop */
+  });
+  return pool;
 }
 
 async function provisionLeastPrivilegeRoles(
@@ -242,12 +262,35 @@ async function provisionLeastPrivilegeRoles(
         u.password = encodeURIComponent(pass);
         return u.toString();
       };
+      const candidateAppUrl = mkUrl(appUser, appPassword);
+      const candidateReaderUrl = mkUrl(readerUser, readerPassword);
+
+      // Verify newly created roles can actually authenticate through the target endpoint
+      // (a PgBouncer / RDS Proxy endpoint with a static userlist.txt can execute CREATE ROLE
+      // if its backend user has CREATEROLE, yet reject client logins as the new role).
+      const probeApp = createScopedPgPool(candidateAppUrl, { max: 1 });
+      const probeReader = createScopedPgPool(candidateReaderUrl, { max: 1 });
+      try {
+        await Promise.all([probeApp.query('SELECT 1'), probeReader.query('SELECT 1')]);
+      } catch (probeErr) {
+        await pool
+          .query(`REVOKE ALL PRIVILEGES ON DATABASE "${dbName}" FROM "${appUser}", "${readerUser}"`)
+          .catch(() => undefined);
+        await pool.query(`DROP ROLE IF EXISTS "${appUser}", "${readerUser}"`).catch(() => undefined);
+        throw probeErr;
+      } finally {
+        await Promise.all([
+          probeApp.end().catch(() => undefined),
+          probeReader.end().catch(() => undefined),
+        ]);
+      }
+
       return {
         appUser,
         appPassword,
-        appUrl: mkUrl(appUser, appPassword),
+        appUrl: candidateAppUrl,
         readerUser,
-        readerUrl: mkUrl(readerUser, readerPassword),
+        readerUrl: candidateReaderUrl,
         canManageRoles: true,
       };
     } catch (err) {
@@ -324,9 +367,7 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
       },
       async stop(): Promise<void> {
         activeEnvPromise = null;
-        await import('../../src/backends/postgres/pg-pool')
-          .then((m) => m.closeAllPostgresPools())
-          .catch(() => undefined);
+        await closeSharedPoolsBounded();
       },
     };
   }
@@ -475,9 +516,7 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
     },
     async stop(): Promise<void> {
       activeEnvPromise = null;
-      await import('../../src/backends/postgres/pg-pool')
-        .then((m) => m.closeAllPostgresPools())
-        .catch(() => undefined);
+      await closeSharedPoolsBounded();
       if (ephemeralCleanup) {
         const fn = ephemeralCleanup;
         ephemeralCleanup = null;

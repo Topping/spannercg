@@ -285,6 +285,10 @@ describePg('drop-repo against live PostgreSQL', () => {
   }, 120_000);
 
   afterAll(async () => {
+    for (const d of [repoDir, legacyDir]) {
+      if (d) fs.rmSync(d, { recursive: true, force: true });
+    }
+    if (!pgEnv) return;
     for (const db of [GRAPH_A, GRAPH_B, ...extraGraphSchemas]) {
       const g = SpannerStore.open(graphCfg(db));
       await g.dropDatabase().catch(() => undefined);
@@ -295,10 +299,7 @@ describePg('drop-repo against live PostgreSQL', () => {
     await r.close().catch(() => undefined);
     await reg?.close().catch(() => undefined);
     await closeAllPostgresPools();
-    await pgEnv?.stop();
-    for (const d of [repoDir, legacyDir]) {
-      if (d) fs.rmSync(d, { recursive: true, force: true });
-    }
+    await pgEnv.stop();
   }, 120_000);
 
   it('drops one repo completely via DROP SCHEMA CASCADE: all 7 registry tables emptied, graph schema physically gone, neighbor + excludes untouched', async () => {
