@@ -257,6 +257,12 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       'postgresql://u@h/db?password=***'
     );
     expect(redactPostgresUrl('-postgres://u:secret@h/db')).toBe('-postgres://u:***@h/db');
+    expect(redactPostgresUrl('postgresql:/user:s3cret@host/db')).toBe(
+      'postgresql:/user:***@host/db'
+    );
+    expect(redactPostgresUrl('Connect failed for user:s3cret@host:5432/db')).toBe(
+      'Connect failed for user:***@host:5432/db'
+    );
 
     // libpq key=value including `sslpassword`
     expect(
@@ -381,6 +387,8 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
 
     expect(() => validatePostgresUrl('')).toThrow(/cannot be empty/);
     assertRejectedWithoutSecret('http://u:sec_http@localhost:5432/cg', 'sec_http', /expected "postgresql:\/\/"/);
+    assertRejectedWithoutSecret('postgresql:/user:s3cret@host/db', 's3cret', /expected "postgresql:\/\/"/);
+    assertRejectedWithoutSecret('user:s3cret@host:5432/db', 's3cret', /expected "postgresql:\/\/"/);
     assertRejectedWithoutSecret('postgresql://u:sec_nohost@/cg', 'sec_nohost', /missing hostname/);
     assertRejectedWithoutSecret('postgresql://u:sec_port0@host:0/cg', 'sec_port0', /port must be between 1 and 65535/);
     assertRejectedWithoutSecret('postgresql://u:sec_port99@host:99999/cg', 'sec_port99', /could not parse URI/);
@@ -434,7 +442,7 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     );
     assertRejectedWithoutSecret(
       'postgresql://u@h/db?password=my pass',
-      'my pass',
+      'pass',
       /whitespace/
     );
     assertRejectedWithoutSecret(
@@ -463,8 +471,10 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       ['postgresql://app@db:5432/app?password=P@secretTail', 'secretTail'],
       ['postgresql://app@db:5432/app?sslpassword=a@b#c', 'b#c'],
       ['postgresql://app@db/app?password=Pass#2024', '2024'],
-      ['postgresql://u@h/db?password=my pass', 'my pass'],
+      ['postgresql://u@h/db?password=my pass', 'pass'],
       ['postgresql://u@h/db?password=my secret_word', 'secret_word'],
+      ['postgresql:/user:s3cret@host/db', 's3cret'],
+      ['user:s3cret@host:5432/db', 's3cret'],
     ] as const) {
       let stripErr: unknown;
       expect(() => {

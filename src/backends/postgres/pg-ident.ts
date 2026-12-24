@@ -233,21 +233,28 @@ function redactQueryPasswordsInUri(
   return uri.replace(valuePattern, '$1***');
 }
 
-function redactSinglePostgresUrlValue(rawUrl: string): string {
-  const m = /^(\s*)([a-z][a-z0-9+.-]*:\/\/)([\s\S]*?)(\s*)$/i.exec(rawUrl);
-  if (!m) return redactPostgresUrl(rawUrl);
-  const [, lead, scheme, body, trail] = m;
-  const pass1 = redactQueryPasswordsInUri(body!, { allowWhitespace: true });
-  const pass2 = redactPgUriRest(scheme!, pass1);
-  const pass3 = redactQueryPasswordsInUri(pass2, { allowWhitespace: true });
-  return redactPostgresUrl(`${lead}${pass3}${trail}`);
+function formatSafeParsedPostgresUrl(parsed: URL, dummyHost: boolean): string {
+  const clone = new URL(parsed.toString());
+  clone.password = '';
+  clone.hash = '';
+  for (const key of [...clone.searchParams.keys()]) {
+    if (/^(?:password|passwd|pwd|sslpassword)$/i.test(key)) {
+      clone.searchParams.delete(key);
+    }
+  }
+  const serialized = clone.toString();
+  return dummyHost ? serialized.replace(`@${DUMMY_UNIX_HOST}`, '@') : serialized;
 }
 
+const BARE_HOST_PORT_OR_PATH_RE =
+  /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::\d+|\/[^\s"'>`)]*)/;
+
 /**
- * Scrub passwords and secret tokens from PostgreSQL URLs (including malformed
- * unencoded passwords containing `/`, `?`, `#`, `:`, `@`, `(`, `)`, quotes, or
- * spaces), query parameters (`password`, `passwd`, `pwd`, `sslpassword`), and
- * libpq key-value connection strings (including unterminated quotes and trailing
+ * Scrub passwords and secret tokens from PostgreSQL URLs (including single-slash
+ * `postgresql:/user:secret@host/db` typos, bare `user:secret@host:5432/db` tokens,
+ * and malformed unencoded passwords containing `/`, `?`, `#`, `:`, `@`, `(`, `)`,
+ * quotes, or spaces), query parameters (`password`, `passwd`, `pwd`, `sslpassword`),
+ * and libpq key-value connection strings (including unterminated quotes and trailing
  * backslashes, in strictly O(N) linear time).
  */
 export function redactPostgresUrl(input: string): string {
@@ -255,8 +262,9 @@ export function redactPostgresUrl(input: string): string {
 
   let out = input;
 
-  // 0. Standalone single-URI input (handles raw spaces in userinfo OR in `?password=my pass`)
-  const standaloneMatch = /^(\s*)([a-z][a-z0-9+.-]*:\/\/)([\s\S]+?)(\s*)$/i.exec(out);
+  // 0. Standalone single-URI input (handles `scheme://` and single-slash `postgres[ql]:/` with spaces)
+  const standaloneMatch =
+    /^(\s*)((?:[a-z][a-z0-9+.-]*:\/\/|postgres(?:ql)?:\/(?!\/)))([\s\S]+?)(\s*)$/i.exec(out);
   if (standaloneMatch) {
     const [, lead, scheme, body, trail] = standaloneMatch;
     const qOrHashIdx = body!.search(/[?#]/);
@@ -275,12 +283,9 @@ export function redactPostgresUrl(input: string): string {
     }
   }
 
-  // 1. Scrub URI tokens embedded in arbitrary logs, prose, or stack traces.
-  //    Uses `(?<![a-z])` (case-insensitive) to avoid O(n^2) scheme-suffix retries
-  //    while still redacting `-postgres://u:secret@h/db`, and runs
-  //    `redactQueryPasswordsInUri` BEFORE `redactPgUriRest`.
+  // 1. Scrub URI tokens (including single-slash `postgres[ql]:/` typos) embedded in logs/stacks.
   out = out.replace(
-    /(?:(["'<`(\[])|(?<![a-z]))([a-z][a-z0-9+.-]*:\/\/)(\S+)/gi,
+    /(?:(["'<`(\[])|(?<![a-z]))((?:[a-z][a-z0-9+.-]*:\/\/|postgres(?:ql)?:\/(?!\/)))(\S+)/gi,
     (_full, openDelim: string | undefined, scheme: string, rawTail: string) => {
       const lead = openDelim ?? '';
       let inner = rawTail;
@@ -299,6 +304,28 @@ export function redactPostgresUrl(input: string): string {
       return `${lead}${redactedUri}${suffix}`;
     }
   );
+
+  // 1b. Scrub scheme-less `user:secret@host:port/db` or `user:secret@host/db` tokens.
+  out = out.replace(/\S+/g, (token) => {
+    if (!token.includes('@') || !token.includes(':') || /:\//.test(token)) {
+      return token;
+    }
+    let lead = '';
+    let core = token;
+    if (core.length > 0 && CLOSING_DELIM_FOR[core[0]!]) {
+      lead = core[0]!;
+      core = core.slice(1);
+    }
+    const lastAt = core.lastIndexOf('@');
+    if (lastAt <= 0) return token;
+    const afterAt = core.slice(lastAt + 1);
+    if (!BARE_HOST_PORT_OR_PATH_RE.test(afterAt)) return token;
+    const userinfo = core.slice(0, lastAt);
+    const colonIdx = userinfo.indexOf(':');
+    if (colonIdx === -1) return token;
+    const redactedAfter = redactQueryPasswordsInUri(afterAt);
+    return `${lead}${userinfo.slice(0, colonIdx)}:***@${redactedAfter}`;
+  });
 
   // 2. Scrub any remaining bare query parameters (`?password=`, `&sslpassword=`, spanning `#` and `@`)
   out = out.replace(
@@ -477,20 +504,21 @@ export function validatePostgresUrl(
     );
   }
   const trimmed = raw.trim();
-  const safeDisplay = () => redactSinglePostgresUrlValue(trimmed);
+  // Pre-parse & parse-error branches NEVER echo raw unparsed URL text so
+  // malformed/typo strings can never leak embedded credentials by construction.
   if (!/^postgres(?:ql)?:\/\//i.test(trimmed)) {
     throw new Ctor(
-      `Invalid PostgreSQL URL "${safeDisplay()}": expected "postgresql://" or "postgres://" scheme.`
+      'Invalid PostgreSQL URL (<redacted>): expected "postgresql://" or "postgres://" scheme.'
     );
   }
   if (/\s/.test(trimmed)) {
     throw new Ctor(
-      `Malformed PostgreSQL URL "${safeDisplay()}": whitespace in URL must be percent-encoded.`
+      'Malformed PostgreSQL URL (<redacted>): whitespace in URL must be percent-encoded.'
     );
   }
   if (trimmed.includes('#')) {
     throw new Ctor(
-      `Malformed PostgreSQL URL "${safeDisplay()}": URL fragments ("#") are not supported (percent-encode "#" as "%23" in credentials).`
+      'Malformed PostgreSQL URL (<redacted>): URL fragments ("#") are not supported (percent-encode "#" as "%23" in credentials).'
     );
   }
 
@@ -500,7 +528,7 @@ export function validatePostgresUrl(
     ({ url: parsed, dummyHost } = parsePostgresWhatwgUrl(trimmed));
   } catch {
     throw new Ctor(
-      `Malformed PostgreSQL URL "${safeDisplay()}": could not parse URI (percent-encode special characters in credentials).`
+      'Malformed PostgreSQL URL (<redacted>): could not parse URI (percent-encode special characters in credentials).'
     );
   }
 
@@ -511,15 +539,18 @@ export function validatePostgresUrl(
     parsed.hash.includes('@')
   ) {
     throw new Ctor(
-      `Malformed PostgreSQL URL "${safeDisplay()}": unencoded "@" in URI (percent-encode "@" as "%40").`
+      'Malformed PostgreSQL URL (<redacted>): unencoded "@" in URI (percent-encode "@" as "%40").'
     );
   }
+
+  // Post-parse branches display exclusively a credential-cleared WHATWG URL clone.
+  const safeParsedDisplay = () => formatSafeParsedPostgresUrl(parsed, dummyHost);
 
   const queryHost = parsed.searchParams.get('host')?.trim();
   const host = dummyHost ? '' : parsed.hostname.replace(/^\[(.+)\]$/, '$1').trim();
   if (!host && !queryHost) {
     throw new Ctor(
-      `Invalid PostgreSQL URL "${safeDisplay()}": missing hostname.`
+      `Invalid PostgreSQL URL "${safeParsedDisplay()}": missing hostname.`
     );
   }
 
@@ -527,7 +558,7 @@ export function validatePostgresUrl(
     const portNum = Number(parsed.port);
     if (!/^\d+$/.test(parsed.port) || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       throw new Ctor(
-        `Invalid port "${parsed.port}" in PostgreSQL URL "${safeDisplay()}": port must be between 1 and 65535.`
+        `Invalid port "${parsed.port}" in PostgreSQL URL "${safeParsedDisplay()}": port must be between 1 and 65535.`
       );
     }
   }
@@ -535,7 +566,7 @@ export function validatePostgresUrl(
   const sslMode = parsed.searchParams.get('sslmode')?.trim().toLowerCase();
   if (sslMode && !ALLOWED_PG_SSL_MODES.has(sslMode)) {
     throw new Ctor(
-      `Unsupported sslmode "${sslMode}" in PostgreSQL URL "${safeDisplay()}": expected one of ${[...ALLOWED_PG_SSL_MODES].join(', ')}.`
+      `Unsupported sslmode "${sslMode}" in PostgreSQL URL "${safeParsedDisplay()}": expected one of ${[...ALLOWED_PG_SSL_MODES].join(', ')}.`
     );
   }
 
@@ -579,7 +610,7 @@ export function stripPostgresUrlCredentials(raw: string): string {
     (parsed.username !== '' && (totalAtCount !== 1 || atPos === -1 || authority.slice(0, atPos).includes(':')))
   ) {
     throw new SpannerConfigError(
-      `Refusing to persist PostgreSQL URL with ambiguous userinfo: "${redactSinglePostgresUrlValue(raw)}".`
+      'Refusing to persist PostgreSQL URL with ambiguous userinfo (<redacted>).'
     );
   }
 
