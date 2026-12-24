@@ -429,12 +429,15 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
     };
 
     for (const mode of ['prefer', 'allow'] as const) {
-      const modePool = createPostgresPool(mkModeUrl(mode), { max: 2 });
+      const modePool = createPostgresPool(mkModeUrl(mode), { max: 4 });
       try {
-        const first = await modePool.query<{ ok: number }>('SELECT 101::bigint AS ok');
-        const second = await modePool.query<{ ok: number }>('SELECT 102::bigint AS ok');
-        expect(first.rows[0]?.ok).toBe(101);
-        expect(second.rows[0]?.ok).toBe(102);
+        // Concurrent initial Promise.all queries on a cold `prefer`/`allow` pool MUST all succeed!
+        const [r1, r2, r3] = await Promise.all([
+          modePool.query<{ ok: number }>('SELECT 101::bigint AS ok'),
+          modePool.query<{ ok: number }>('SELECT 102::bigint AS ok'),
+          modePool.query<{ ok: number }>('SELECT 103::bigint AS ok'),
+        ]);
+        expect([r1.rows[0]?.ok, r2.rows[0]?.ok, r3.rows[0]?.ok]).toEqual([101, 102, 103]);
       } finally {
         await modePool.end();
       }
@@ -460,9 +463,9 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
       await expect(RegistryStore.create(stubCfg)).rejects.toThrow(
         /PostgreSQL registry store adapter not yet wired/
       );
-      await expect(preflightSpanner(stubCfg)).rejects.toThrow(
-        /PostgreSQL preflight not yet wired/
-      );
+      const pfRes = await preflightSpanner(stubCfg);
+      expect(pfRes.ok).toBe(false);
+      expect(pfRes.error).toMatch(/PostgreSQL preflight not yet wired/);
     } finally {
       if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;

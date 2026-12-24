@@ -167,15 +167,15 @@ export function writeConnectionProfile(
 export function resolveGlobalDefault(env: NodeJS.ProcessEnv = process.env): GlobalSpannerConfig {
   const file = readGlobalConfig(env);
   const envBackend = env.SPANNERCG_SPANNER_BACKEND?.trim() || env.SPANNERCG_BACKEND?.trim();
-  const envPgUrl = env.SPANNERCG_POSTGRES_URL?.trim() ? stripPostgresUrlCredentials(env.SPANNERCG_POSTGRES_URL) : undefined;
+  const hasEnvPg = Boolean(env.SPANNERCG_POSTGRES_URL?.trim());
   const hasEnvCloud = Boolean(env.SPANNERCG_SPANNER_INSTANCE || env.SPANNERCG_SPANNER_PROJECT);
   const backend: SpannerBackendKind | undefined =
     envBackend === 'cloud' || envBackend === 'omni' || envBackend === 'postgres'
       ? envBackend
-      : envPgUrl ? 'postgres' : hasEnvCloud
+      : hasEnvPg ? 'postgres' : hasEnvCloud
         ? 'cloud'
         : file.backend;
-  const pgUrl = backend === 'postgres' ? (envPgUrl ?? file.postgresUrl) : undefined;
+  const pgUrl = backend === 'postgres' ? (hasEnvPg ? stripPostgresUrlCredentials(env.SPANNERCG_POSTGRES_URL!) : file.postgresUrl) : undefined;
   return {
     backend,
     project: env.SPANNERCG_SPANNER_PROJECT ?? file.project,

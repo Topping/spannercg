@@ -118,7 +118,6 @@ export function classifySpannerError(
 
 /** Run the three checks. Never throws — failures land in `.error`. */
 export async function preflightSpanner(cfg: SpannerBackendConfig): Promise<SpannerPreflightResult> {
-  if (cfg.backend === 'postgres') throw new Error('PostgreSQL preflight not yet wired (Phase 3A).');
   const out: SpannerPreflightResult = {
     checked: true,
     ok: false,
@@ -126,6 +125,7 @@ export async function preflightSpanner(cfg: SpannerBackendConfig): Promise<Spann
     databaseExists: false,
     hasGraph: false,
   };
+  if (cfg.backend === 'postgres') return { ...out, error: 'PostgreSQL preflight not yet wired (Phase 3A).' };
   if (process.env.SPANNERCG_SKIP_SPANNER_PREFLIGHT === '1') {
     return { ...out, checked: false, ok: true };
   }

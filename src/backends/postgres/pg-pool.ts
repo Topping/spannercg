@@ -34,9 +34,9 @@ import {
   type QueryResult,
   type QueryResultRow,
 } from 'pg';
+import { SpannerConfigError } from '../../db/connection-profile';
 import {
   ALLOWED_PG_SSL_MODES,
-  SpannerConfigError,
   parsePostgresWhatwgUrl,
   redactPostgresError,
   validatePostgresUrl,
@@ -120,8 +120,11 @@ export function isSslNegotiationFallbackEligible(
       msg
     );
   }
-  // mode === 'allow': upgrade plaintext -> TLS only when server demands SSL (e.g. rds.force_ssl=1)
-  return /SSL off|SSL.*required|must use SSL|pg_hba\.conf.*SSL|encryption is required/i.test(msg);
+  // mode === 'allow': upgrade plaintext -> TLS when server demands SSL
+  // (including PostgreSQL 12-19+ / AWS RDS rds.force_ssl=1 `pg_hba.conf ... no encryption`)
+  return /no encryption|SSL off|SSL.*required|must use SSL|pg_hba\.conf.*SSL|encryption is required/i.test(
+    msg
+  );
 }
 
 /**
@@ -535,7 +538,8 @@ export function instrumentPostgresPool(
     }
   });
 
-  let sslNegotiationDone = sslNegotiation === null;
+  let sslState: 'probing' | 'locked' = sslNegotiation === null ? 'locked' : 'probing';
+  let probeInFlight: Promise<void> | null = null;
 
   const origConnect = pool.connect.bind(pool) as {
     (): Promise<PoolClient>;
@@ -562,26 +566,38 @@ export function instrumentPostgresPool(
       });
     });
 
-  const connectWithNegotiationAndAuthRetry = async (): Promise<{
+  const runConnectLoop = async (isProbeLeader: boolean): Promise<{
     client: PoolClient;
     done: (release?: unknown) => void;
   }> => {
     let retriedAuth = false;
     for (;;) {
       try {
-        return await attemptRawConnect();
+        const connected = await attemptRawConnect();
+        if (isProbeLeader && sslState === 'probing') {
+          // Lock the negotiated SSL mode on first successful connection so a
+          // later transient TLS error can NEVER downgrade a TLS pool to plaintext.
+          sslState = 'locked';
+        }
+        return connected;
       } catch (err) {
         if (
-          !sslNegotiationDone &&
+          isProbeLeader &&
+          sslState === 'probing' &&
           sslNegotiation &&
           isSslNegotiationFallbackEligible(sslNegotiation.mode, err)
         ) {
-          sslNegotiationDone = true;
+          sslState = 'locked';
           const poolWithOpts = pool as unknown as { options?: PoolConfig };
           if (poolWithOpts.options) {
             poolWithOpts.options.ssl = sslNegotiation.fallbackSsl;
           }
           continue;
+        }
+
+        if (isProbeLeader && sslState === 'probing' && sslNegotiation?.mode === 'prefer' && isInvalidPasswordError(err)) {
+          // Reaching PostgreSQL authentication proves the TLS handshake succeeded.
+          sslState = 'locked';
         }
 
         if (tokenCache && !retriedAuth && isInvalidPasswordError(err)) {
@@ -596,6 +612,28 @@ export function instrumentPostgresPool(
         throw redactPostgresError(err);
       }
     }
+  };
+
+  const connectWithNegotiationAndAuthRetry = async (): Promise<{
+    client: PoolClient;
+    done: (release?: unknown) => void;
+  }> => {
+    while (sslState === 'probing' && probeInFlight !== null) {
+      await probeInFlight;
+    }
+    if (sslState === 'probing') {
+      let releaseWaiters!: () => void;
+      probeInFlight = new Promise<void>((resolve) => {
+        releaseWaiters = resolve;
+      });
+      try {
+        return await runConnectLoop(true);
+      } finally {
+        probeInFlight = null;
+        releaseWaiters();
+      }
+    }
+    return runConnectLoop(false);
   };
 
   const wrappedConnect = ((

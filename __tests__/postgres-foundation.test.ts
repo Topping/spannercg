@@ -195,17 +195,26 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(redactPostgresUrl('postgresql://cg_user:s3cr3tPass@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user:***@db.internal:5432/spannercg'
     );
-    // Raw unencoded `/`, `?`, `#`, `@`, and `:` inside password!
+    // Raw unencoded `/`, `?`, `#`, `@`, and `:` inside password — including `@` BEFORE `?` or `#`!
     expect(
       redactPostgresUrl('postgresql://admin:sec/ret?frag=1#hash:p@ss@10.0.0.5:5432/cg')
     ).toBe('postgresql://admin:***@10.0.0.5:5432/cg');
+    expect(redactPostgresUrl('postgres://app:P@ss?word@db/app')).toBe(
+      'postgres://app:***@db/app'
+    );
+    expect(redactPostgresUrl('postgres://app:P@ss#2024@db/app')).toBe(
+      'postgres://app:***@db/app'
+    );
+    // Embedded URLs containing `(`, `)`, quotes, `<`, `>`, or backticks inside passwords
+    expect(
+      redactPostgresUrl('failed on postgres://u:pa(ss)\'"<>`@host:5432/db during connect')
+    ).toBe('failed on postgres://u:***@host:5432/db during connect');
+    expect(
+      redactPostgresUrl('failed on ("postgres://u:pa(ss)@host:5432/db?password=q(1)").')
+    ).toBe('failed on ("postgres://u:***@host:5432/db?password=***").');
     expect(
       redactPostgresUrl('Error connecting to postgres://admin:5432/my_raw_secret@db.internal:5432/cg today')
     ).toBe('Error connecting to postgres://admin:***@db.internal:5432/cg today');
-    // Clean RFC-3986 userinfo with `@` in query parameter preserves host & query while redacting password
-    expect(
-      redactPostgresUrl('postgresql://cg_user:top_secret@db.internal:5432/cg?app=dev@acme.com')
-    ).toBe('postgresql://cg_user:***@db.internal:5432/cg?app=dev@acme.com');
     // Standalone URL with space + `/` + `?` + `#` in password
     expect(
       redactPostgresUrl('postgresql://cg_user:my raw/pass?1#2@db.internal:5432/cg')
@@ -233,9 +242,9 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       )
     ).toBe('DSN: host=127.0.0.1 user=cg password=*** pwd=*** passwd=*** sslpassword=*** dbname=cg');
 
-    // ReDoS linear-time resistance: 200 backslashes + unterminated single/double quote MUST complete in <50ms and redact through end!
-    const redosPayloadSingle = `host=127.0.0.1 password='${'\\'.repeat(200)}unterminated_secret_1`;
-    const redosPayloadDouble = `host=127.0.0.1 sslpassword="${'\\'.repeat(200)}unterminated_secret_2`;
+    // ReDoS linear-time resistance: 200 backslashes + unterminated single/double quote AND trailing `\` at EOF!
+    const redosPayloadSingle = `host=127.0.0.1 password='${'\\'.repeat(200)}unterminated_secret_1\\`;
+    const redosPayloadDouble = `host=127.0.0.1 sslpassword="${'\\'.repeat(200)}unterminated_secret_2\\`;
     const t0 = performance.now();
     const red1 = redactPostgresUrl(redosPayloadSingle);
     const red2 = redactPostgresUrl(redosPayloadDouble);
@@ -245,6 +254,9 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(red2).toBe('host=127.0.0.1 sslpassword=***');
     expect(red1).not.toContain('unterminated_secret_1');
     expect(red2).not.toContain('unterminated_secret_2');
+    expect(redactPostgresUrl("host=127.0.0.1 password='trailing_backslash_secret\\")).toBe(
+      'host=127.0.0.1 password=***'
+    );
   });
 
   it('redacts AggregateError.errors (synthesizing non-empty message), cyclic causes, and deep cause chains', () => {
@@ -368,6 +380,16 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       /could not parse URI/
     );
     assertRejectedWithoutSecret(
+      'postgres://app:P@ss?word@db/app',
+      'ss?word',
+      /unencoded "@"/
+    );
+    assertRejectedWithoutSecret(
+      'postgres://app:P@ss#2024@db/app',
+      'ss#2024',
+      /unencoded "@"/
+    );
+    assertRejectedWithoutSecret(
       'postgresql://admin:space secret@db.internal:5432/cg',
       'space secret',
       /whitespace in URL/
@@ -388,6 +410,8 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       'http://u:secret@host/db',
       'postgresql://u:secret@[bad',
       'postgresql://admin:5432/smuggled_secret@db.internal:5432/cg',
+      'postgres://app:P@ss_secret?word@db/app',
+      'postgres://app:P@ss_secret#2024@db/app',
     ]) {
       let stripErr: unknown;
       expect(() => {
@@ -519,9 +543,10 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(cloudDef.backend).toBe('cloud');
     expect(cloudDef.postgresUrl).toBeUndefined();
 
+    // Even if SPANNERCG_POSTGRES_URL is malformed when explicit cloud/omni is selected, global-config ignores it!
     const omniEnv = makeEnv({
       SPANNERCG_SPANNER_BACKEND: 'omni',
-      SPANNERCG_POSTGRES_URL: pgUrl,
+      SPANNERCG_POSTGRES_URL: 'not-even-a-valid-url-with-secret',
     });
     expect(resolveConnectionProfile(omniEnv)?.profile.backend).toBe('omni');
     const omniDef = resolveGlobalDefault(omniEnv);
@@ -762,9 +787,11 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
       await expect(RegistryStore.openOrCreate(pgCoords)).rejects.toThrow(
         /PostgreSQL registry store adapter not yet wired/
       );
-      await expect(preflightSpanner(pgCoords)).rejects.toThrow(
-        /PostgreSQL preflight not yet wired/
-      );
+      // preflightSpanner honors its "Never throws — failures land in .error" contract without touching GCP!
+      const preflightRes = await preflightSpanner(pgCoords);
+      expect(preflightRes.ok).toBe(false);
+      expect(preflightRes.checked).toBe(true);
+      expect(preflightRes.error).toMatch(/PostgreSQL preflight not yet wired/);
     } finally {
       if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
@@ -921,7 +948,12 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(
       isSslNegotiationFallbackEligible(
         'allow',
-        Object.assign(new Error('no pg_hba.conf entry for host "10.0.0.2", SSL off'), { code: '28000' })
+        Object.assign(
+          new Error(
+            'no pg_hba.conf entry for host "10.0.0.2", user "cg_app", database "spannercg", no encryption'
+          ),
+          { code: '28000' }
+        )
       )
     ).toBe(true);
     expect(isSslNegotiationFallbackEligible('allow', new Error('connect ECONNREFUSED'))).toBe(false);
@@ -1083,24 +1115,47 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(cache.hasCachedToken()).toBe(false);
     pIdle.emit('error', new Error('non-auth socket reset'));
 
-    // 2. sslmode=prefer: server rejects SSL -> flips pool.options.ssl to false -> retries & succeeds
+    // 2. sslmode=prefer: concurrent Promise.all connects share single-flight probe -> all 3 succeed!
     const pPrefer = makeMockPool(
-      [new Error('The server does not support SSL connections'), 'ok'],
+      [new Error('The server does not support SSL connections'), 'ok', 'ok', 'ok'],
       {
         initialSsl: { rejectUnauthorized: false },
         sslNegotiation: { mode: 'prefer', fallbackSsl: false },
       }
     );
-    expect(await pPrefer.connect()).toBeDefined();
+    const [pc1, pc2, pc3] = await Promise.all([
+      pPrefer.connect(),
+      pPrefer.connect(),
+      pPrefer.connect(),
+    ]);
+    expect([pc1, pc2, pc3].every(Boolean)).toBe(true);
     expect(pPrefer.options.ssl).toBe(false);
 
-    // 3. sslmode=allow + RDS force_ssl (28000 SSL off) + stale IAM token (28000 PAM) -> upgrades to TLS THEN refreshes token & succeeds!
+    // 2b. sslmode=prefer locks TLS permanently on first TLS success (never downgrades on a later TLS error!)
+    const pPreferLockedTls = makeMockPool(
+      ['ok', new Error('There was an error establishing an SSL connection')],
+      {
+        initialSsl: { rejectUnauthorized: false },
+        sslNegotiation: { mode: 'prefer', fallbackSsl: false },
+      }
+    );
+    expect(await pPreferLockedTls.connect()).toBeDefined();
+    expect(pPreferLockedTls.options.ssl).toEqual({ rejectUnauthorized: false });
+    await expect(pPreferLockedTls.connect()).rejects.toThrow(
+      /error establishing an SSL connection/
+    );
+    expect(pPreferLockedTls.options.ssl).toEqual({ rejectUnauthorized: false });
+
+    // 3. sslmode=allow + PG18/RDS force_ssl (`28000 ... no encryption`) + stale IAM token (`28000` PAM) -> upgrades to TLS THEN refreshes token & succeeds!
     await cache.getPassword();
     const pAllow = makeMockPool(
       [
-        Object.assign(new Error('FATAL: no pg_hba.conf entry for host "10.0.0.5", SSL off'), {
-          code: '28000',
-        }),
+        Object.assign(
+          new Error(
+            'FATAL: no pg_hba.conf entry for host "10.0.0.5", user "cg_app", database "spannercg", no encryption'
+          ),
+          { code: '28000' }
+        ),
         mkAuthErr('28000', 'stale_iam_tok'),
         'ok',
       ],
