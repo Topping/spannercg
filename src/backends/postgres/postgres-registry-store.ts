@@ -556,40 +556,62 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       }
     };
 
+    // Deduplicate intra-batch file bundles by `cleanPath` (last bundle wins) and
+    // deduplicate intra-bundle `defs`/`refs` by PK (last entry wins) before group
+    // splitting so multi-chunk concurrent waves stay 100% deterministic.
+    const dedupedBundlesByPath = new Map<
+      string,
+      { cleanPath: string; cleanFp: string; bundle: RegistryFileBundle }
+    >();
     for (const b of bundles) {
       const cleanPath = validatePgRegistryKey(b.path, 'file_path', 2000);
-      const cleanFp = stripNullBytes(b.fingerprint);
+      dedupedBundlesByPath.set(cleanPath, {
+        cleanPath,
+        cleanFp: stripNullBytes(b.fingerprint),
+        bundle: b,
+      });
+    }
 
-      const defRows: PgDefWriteRow[] = b.defs.map((d) => ({
-        filePath: cleanPath,
-        symbolHash: toBufferBytea(d.symbolHash),
-        symbolNorm: clampIndexedString(d.symbolNorm, 2000),
-        symbolFull: stripNullBytes(d.symbolFull),
-        nodeId: clampIndexedString(d.nodeId, 200),
-        kind: d.kind == null ? null : clampIndexedString(d.kind, 128),
-      }));
+    for (const { cleanPath, cleanFp, bundle: b } of dedupedBundlesByPath.values()) {
+      const defRowMap = new Map<string, PgDefWriteRow>();
+      for (const d of b.defs) {
+        const symbolHash = toBufferBytea(d.symbolHash);
+        defRowMap.set(symbolHash.toString('hex'), {
+          filePath: cleanPath,
+          symbolHash,
+          symbolNorm: clampIndexedString(d.symbolNorm, 2000),
+          symbolFull: stripNullBytes(d.symbolFull),
+          nodeId: clampIndexedString(d.nodeId, 200),
+          kind: d.kind == null ? null : clampIndexedString(d.kind, 128),
+        });
+      }
+      const defRows: PgDefWriteRow[] = [...defRowMap.values()];
 
-      const refRows: PgRefWriteRow[] = b.refs.map((r) => ({
-        filePath: cleanPath,
-        symbolHash: toBufferBytea(r.symbolHash),
-        edgeKind: validatePgRegistryKey(r.edgeKind, 'edge_kind', 128),
-        symbolNorm: clampIndexedString(r.symbolNorm, 2000),
-        versionRef: null,
-        nodeId: clampIndexedString(r.nodeId, 200),
-        occCount: Math.trunc(Number(r.occCount)),
-        firstLine: r.firstLine == null ? null : Math.trunc(Number(r.firstLine)),
-      }));
+      const refRowMap = new Map<string, PgRefWriteRow>();
+      for (const r of b.refs) {
+        const symbolHash = toBufferBytea(r.symbolHash);
+        const edgeKind = validatePgRegistryKey(r.edgeKind, 'edge_kind', 128);
+        refRowMap.set(`${symbolHash.toString('hex')}|${edgeKind}`, {
+          filePath: cleanPath,
+          symbolHash,
+          edgeKind,
+          symbolNorm: clampIndexedString(r.symbolNorm, 2000),
+          versionRef: null,
+          nodeId: clampIndexedString(r.nodeId, 200),
+          occCount: Math.trunc(Number(r.occCount)),
+          firstLine: r.firstLine == null ? null : Math.trunc(Number(r.firstLine)),
+        });
+      }
+      const refRows: PgRefWriteRow[] = [...refRowMap.values()];
 
-      const newDefHex = new Set(defRows.map((d) => d.symbolHash.toString('hex')));
+      const newDefHex = new Set(defRowMap.keys());
       const existingDefsForPath =
         existing.defKeys.get(b.path) ?? existing.defKeys.get(cleanPath) ?? [];
       const staleDefs: PgDefKeyEntry[] = existingDefsForPath
         .filter((h) => !newDefHex.has(h.toString('hex')))
         .map((h) => ({ filePath: cleanPath, symbolHash: toBufferBytea(h) }));
 
-      const newRefKeys = new Set(
-        refRows.map((r) => `${r.symbolHash.toString('hex')}|${r.edgeKind}`)
-      );
+      const newRefKeys = new Set(refRowMap.keys());
       const existingRefsForPath =
         existing.refKeys.get(b.path) ?? existing.refKeys.get(cleanPath) ?? [];
       const staleRefs: PgRefKeyEntry[] = existingRefsForPath
@@ -663,8 +685,14 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       }
     }
 
+    const dedupedRemovedByPath = new Map<string, string>();
     for (const rawPath of removed) {
       const cleanPath = validatePgRegistryKey(rawPath, 'file_path', 2000);
+      if (dedupedBundlesByPath.has(cleanPath)) continue;
+      dedupedRemovedByPath.set(cleanPath, rawPath);
+    }
+
+    for (const [cleanPath, rawPath] of dedupedRemovedByPath.entries()) {
       const oldDefs = (
         existing.defKeys.get(rawPath) ?? existing.defKeys.get(cleanPath) ?? []
       ).map((h) => ({ filePath: cleanPath, symbolHash: toBufferBytea(h) }));

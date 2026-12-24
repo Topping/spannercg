@@ -31,10 +31,10 @@ Upstream maintains 20 `*-omni.test.ts` suites. Every remote-backend behavioral s
 | `stateless-writer-omni.test.ts` | **Must Port** (`--no-local-state` delta hydration & natural-key parity) | `__tests__/stateless-writer-pg.test.ts` | **COMPLETE (P2A)** |
 | `stored-source-omni.test.ts` | **Must Port** (`--store-source` `file_contents` remote code serving & secret redaction) | `__tests__/stored-source-pg.test.ts` | **COMPLETE (P2A)** |
 | `scip-sync-omni.test.ts` | **Must Port** (SCIP overlay push & incremental sync) | `__tests__/scip-sync-pg.test.ts` | **COMPLETE (P2A)** |
-| `cli-cross-repo-omni.test.ts` | **Must Port** (CLI cross-repo symbol def/ref queries) | `__tests__/cli-cross-repo-pg.test.ts` | `PENDING (P2)` |
-| `cross-repo-mcp-omni.test.ts` | **Must Port** (MCP cross-repo resolution via `RepoRouter` & `RegistryStore`) | `__tests__/cross-repo-mcp-pg.test.ts` | `PENDING (P2)` |
-| `cross-repo-failures-omni.test.ts` | **Must Port** (graceful degradation when sibling repo schema missing/unreachable) | `__tests__/cross-repo-failures-pg.test.ts` | `PENDING (P2)` |
-| `multi-repo-explore-omni.test.ts` | **Must Port** (shared `pg.Pool` serving multiple repo schemas via `RepoRouter`) | `__tests__/multi-repo-explore-pg.test.ts` | `PENDING (P2)` |
+| `cli-cross-repo-omni.test.ts` | **Must Port** (CLI cross-repo symbol def/ref queries) | `__tests__/cli-cross-repo-pg.test.ts` | **COMPLETE (P2)** |
+| `cross-repo-mcp-omni.test.ts` | **Must Port** (MCP cross-repo resolution via `RepoRouter` & `RegistryStore`) | `__tests__/cross-repo-mcp-pg.test.ts` | **COMPLETE (P2)** |
+| `cross-repo-failures-omni.test.ts` | **Must Port** (graceful degradation when sibling repo schema missing/unreachable) | `__tests__/cross-repo-failures-pg.test.ts` | **COMPLETE (P2)** |
+| `multi-repo-explore-omni.test.ts` | **Must Port** (shared `pg.Pool` serving multiple repo schemas via `RepoRouter`) | `__tests__/multi-repo-explore-pg.test.ts` | **COMPLETE (P2)** |
 | `drop-repo-omni.test.ts` | **Must Port** (`DROP SCHEMA CASCADE` + registry purge + immediate re-index) | `__tests__/drop-repo-pg.test.ts` | **COMPLETE (P2A)** |
 | `engineer-attach-omni.test.ts` | **Must Port** (read-only engineer attach using least-privilege reader role) | `__tests__/engineer-attach-pg.test.ts` | `PENDING (P3)` |
 | `omni-setup.test.ts` | **Must Port** (`spannercg setup --backend postgres` & `connect` wizard flows) | `__tests__/postgres-setup-pg.test.ts` | `PENDING (P3)` |
@@ -45,6 +45,6 @@ Upstream maintains 20 `*-omni.test.ts` suites. Every remote-backend behavioral s
 | `registry-drift-chain-omni.test.ts` | **Must Port** (sequential commit drift & incremental receipt reconciliation) | `__tests__/registry-drift-chain-pg.test.ts` | `PENDING (P2)` |
 | `registry-failure-matrix-omni.test.ts` | **Must Port** (fenced zombie writer rejection across push stages) | `__tests__/registry-failure-matrix-pg.test.ts` | `PENDING (P2)` |
 | `registry-chaos-omni.test.ts` | **Must Port** (seeded multi-round random crash-point convergence soak) | `__tests__/registry-chaos-pg.test.ts` | `PENDING (P2)` |
-| `spanner-push-auto-omni.test.ts` & `spanner-shard-omni.test.ts` | **Must Port** (multi-process sharded worker push against shared Postgres schema) | `__tests__/postgres-sharded-push-pg.test.ts` | `PENDING (P2)` |
-| `batchwrite-byte-cap-omni.test.ts` & `batchwrite-recovery-omni.test.ts` | **Replace with PG Bulk Edge-Case Suite** (Spanner `MutationGroup` 10MB/80k-mod stream is Spanner-specific; replace with Postgres >65,535-param `UNNEST`, `\u0000` NUL byte, >2,704-byte `qualified_name`, and retry-idempotency suite) | `__tests__/postgres-edge-cases-pg.test.ts` | `PENDING (P2)` |
+| `spanner-push-auto-omni.test.ts` & `spanner-shard-omni.test.ts` | **Must Port** (multi-process sharded worker push against shared Postgres schema) | `__tests__/postgres-sharded-push-pg.test.ts` | **COMPLETE (P2)** |
+| `batchwrite-byte-cap-omni.test.ts` & `batchwrite-recovery-omni.test.ts` | **Replace with PG Bulk Edge-Case Suite** (Spanner `MutationGroup` 10MB/80k-mod stream is Spanner-specific; replace with Postgres >65,535-param `UNNEST`, `\u0000` NUL byte, >2,704-byte `qualified_name`, and retry-idempotency suite) | `__tests__/postgres-edge-cases-pg.test.ts` | **COMPLETE (P2)** |
 | *(New — AWS RDS & Security)* | Non-superuser/reader roles, TLS CA verification, dynamic `SPANNERCG_POSTGRES_PASSWORD_CMD` rotation, secret redaction | `__tests__/aws-rds-readiness-pg.test.ts` | `PENDING (P3)` |
