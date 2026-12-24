@@ -15,8 +15,9 @@
 
 import * as fs from 'fs';
 import { globalConfigPath } from '../setup/global-config';
+import { formatPostgresBackendLabel, resolvePostgresEnvProfile, resolvePostgresFileProfile, toPostgresConnectionProfile, type PostgresConnectionProfile } from '../backends/postgres/pg-ident';
 
-export type SpannerBackendKind = 'cloud' | 'omni';
+export type SpannerBackendKind = 'cloud' | 'omni' | 'postgres';
 
 export type SpannerConnectionProfile =
   | {
@@ -29,7 +30,8 @@ export type SpannerConnectionProfile =
       readonly endpoint: string;
       readonly project: 'default';
       readonly instance: 'default';
-    };
+    }
+  | PostgresConnectionProfile;
 
 export interface ResolvedConnectionProfile {
   readonly profile: SpannerConnectionProfile;
@@ -229,11 +231,14 @@ export function resolveConnectionProfile(
     }
   }
 
-  const envBackend = env.SPANNERCG_SPANNER_BACKEND?.trim() || undefined;
+  const envBackend = env.SPANNERCG_SPANNER_BACKEND?.trim() || env.SPANNERCG_BACKEND?.trim() || undefined;
   const envEndpoint = env.SPANNERCG_SPANNER_ENDPOINT?.trim() || undefined;
   const envProject = env.SPANNERCG_SPANNER_PROJECT?.trim() || undefined;
   const envInstance = env.SPANNERCG_SPANNER_INSTANCE?.trim() || undefined;
   const envRegistryDb = env.SPANNERCG_REGISTRY_DATABASE?.trim() || undefined;
+
+  const pgEnv = resolvePostgresEnvProfile(env, SpannerConfigError, Boolean(envEndpoint));
+  if (pgEnv) return pgEnv;
 
   const hasLayer1Env = Boolean(envBackend || envEndpoint || envProject || envInstance);
 
@@ -323,6 +328,9 @@ export function resolveConnectionProfile(
   const rawInstance = typeof rawObj.instance === 'string' ? rawObj.instance.trim() : undefined;
   const fileRegistryDb = typeof rawObj.registryDatabase === 'string' ? rawObj.registryDatabase.trim() : undefined;
 
+  const pgFile = resolvePostgresFileProfile(rawObj, cfgPath, envRegistryDb, SpannerConfigError, Boolean(rawEndpoint));
+  if (pgFile) return pgFile;
+
   if (!rawBackend && !rawEndpoint && !rawProject && !rawInstance) {
     return null;
   }
@@ -387,6 +395,7 @@ export interface SpannerCoordsLike {
   project?: string | null;
   instance?: string | null;
   endpoint?: string | null;
+  postgresUrl?: string | null;
 }
 
 /**
@@ -396,6 +405,7 @@ export interface SpannerCoordsLike {
  */
 export function toConnectionProfile(cfg: SpannerCoordsLike): SpannerConnectionProfile {
   const backend: SpannerBackendKind = cfg.backend ?? 'cloud';
+  if (backend === 'postgres' || cfg.postgresUrl) return toPostgresConnectionProfile(backend, cfg.postgresUrl, cfg.gcpProjectId ?? cfg.project, cfg.instance, Boolean(cfg.endpoint), SpannerConfigError);
   if (backend !== 'cloud' && backend !== 'omni') {
     throw new SpannerConfigError(`Invalid Spanner backend "${String(backend)}": expected "cloud" or "omni".`);
   }
@@ -446,7 +456,9 @@ export function fromConnectionProfile(
   instance: string;
   database?: string;
   endpoint?: string;
+  postgresUrl?: string;
 } {
+  if (profile.backend === 'postgres') return { backend: 'postgres', gcpProjectId: 'postgres', instance: 'postgres', ...(database !== undefined ? { database } : {}), postgresUrl: profile.postgresUrl };
   if (profile.backend === 'omni') {
     return {
       backend: 'omni',
@@ -472,6 +484,8 @@ export function isOmniConfig(cfg: SpannerCoordsLike | null | undefined): boolean
   return Boolean(cfg && cfg.backend === 'omni');
 }
 
+export function isPostgresConfig(cfg: SpannerCoordsLike | null | undefined): boolean { return Boolean(cfg && cfg.backend === 'postgres'); }
+
 /**
  * Format a human-readable backend label:
  * - Omni: `omni @ localhost:15000`
@@ -485,12 +499,14 @@ export function formatSpannerBackendLabel(
   if (!cfgOrProfile) return 'unknown Spanner backend';
   try {
     const profile = toConnectionProfile(cfgOrProfile);
+    if (profile.backend === 'postgres') return formatPostgresBackendLabel(profile.postgresUrl);
     if (profile.backend === 'omni') {
       return `omni @ ${profile.endpoint}`;
     }
     return opts?.bareInstance ? profile.instance : `instance ${profile.instance}`;
   } catch {
     const raw = cfgOrProfile as SpannerCoordsLike;
+    if (raw.backend === 'postgres' || raw.postgresUrl) return formatPostgresBackendLabel(raw.postgresUrl ?? '');
     if (raw.backend === 'omni' || raw.endpoint) {
       return `omni @ ${raw.endpoint || DEFAULT_OMNI_ENDPOINT}`;
     }
@@ -526,9 +542,9 @@ export function parsePushWorkerProfile(raw: string | undefined): SpannerConnecti
     throw new SpannerConfigError('Invalid SPANNERCG_PUSHW_PROFILE payload: expected a JSON object.');
   }
   const obj = parsed as Record<string, unknown>;
-  if (obj.backend !== 'cloud' && obj.backend !== 'omni') {
+  if (obj.backend !== 'cloud' && obj.backend !== 'omni' && obj.backend !== 'postgres') {
     throw new SpannerConfigError(
-      `Invalid backend in SPANNERCG_PUSHW_PROFILE: expected "cloud" or "omni", got "${String(obj.backend)}".`
+      `Invalid backend in SPANNERCG_PUSHW_PROFILE: expected "cloud", "omni", or "postgres", got "${String(obj.backend)}".`
     );
   }
   return toConnectionProfile({
@@ -536,5 +552,6 @@ export function parsePushWorkerProfile(raw: string | undefined): SpannerConnecti
     project: typeof obj.project === 'string' ? obj.project : undefined,
     instance: typeof obj.instance === 'string' ? obj.instance : undefined,
     endpoint: typeof obj.endpoint === 'string' ? obj.endpoint : undefined,
+    postgresUrl: typeof obj.postgresUrl === 'string' ? obj.postgresUrl : undefined,
   });
 }

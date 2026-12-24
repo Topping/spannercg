@@ -25,6 +25,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import type { SpannerBackendKind, SpannerConnectionProfile } from '../db/connection-profile';
+import { stripPostgresUrlCredentials } from '../backends/postgres/pg-ident';
 
 export interface GlobalSpannerConfig {
   backend?: SpannerBackendKind;
@@ -35,6 +36,7 @@ export interface GlobalSpannerConfig {
   /** Local Spanner Omni endpoint (host:port on loopback, e.g. localhost:15000).
    *  Absent for Google Cloud Spanner via ADC. Coordinates only; NEVER credentials. */
   endpoint?: string;
+  postgresUrl?: string;
 }
 
 /** Resolve the config directory: `%APPDATA%\spannercg` on Windows, else
@@ -67,11 +69,12 @@ export function readGlobalConfig(env: NodeJS.ProcessEnv = process.env): GlobalSp
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const c = parsed as Record<string, unknown>;
       return {
-        backend: c.backend === 'cloud' || c.backend === 'omni' ? c.backend : undefined,
+        backend: c.backend === 'cloud' || c.backend === 'omni' || c.backend === 'postgres' ? c.backend : undefined,
         project: typeof c.project === 'string' ? c.project : undefined,
         instance: typeof c.instance === 'string' ? c.instance : undefined,
         registryDatabase: typeof c.registryDatabase === 'string' ? c.registryDatabase : undefined,
         endpoint: typeof c.endpoint === 'string' ? c.endpoint : undefined,
+        ...(typeof c.postgresUrl === 'string' ? { postgresUrl: stripPostgresUrlCredentials(c.postgresUrl) } : {}),
       };
     }
     process.stderr.write(`[spannercg] Warning: ignoring malformed config file at ${cfgPath} (expected a JSON object).\n`);
@@ -98,20 +101,24 @@ export function writeGlobalConfig(next: GlobalSpannerConfig, env: NodeJS.Process
   // Switch-safe cleanup: switching to omni drops cloud project/instance;
   // switching to cloud (or writing a cloud instance without endpoint) drops
   // any stale omni endpoint/backend and clears project if explicitly omitted.
-  if (next.backend === 'omni') {
+  if (next.backend === 'postgres') {
+    delete rawExisting.project; delete rawExisting.instance; delete rawExisting.endpoint;
+  } else if (next.backend === 'omni') {
     delete rawExisting.project;
     delete rawExisting.instance;
+    delete rawExisting.postgresUrl;
   } else if (next.backend === 'cloud' || (next.instance !== undefined && next.endpoint === undefined)) {
     delete rawExisting.endpoint;
+    delete rawExisting.postgresUrl;
     if ('project' in next && next.project === undefined) {
       delete rawExisting.project;
     }
-    if (rawExisting.backend === 'omni' && next.backend === undefined) {
+    if ((rawExisting.backend === 'omni' || rawExisting.backend === 'postgres') && next.backend === undefined) {
       delete rawExisting.backend;
     }
   }
 
-  const merged = { ...rawExisting, ...next };
+  const merged = { ...rawExisting, ...(next.postgresUrl !== undefined ? { ...next, postgresUrl: stripPostgresUrlCredentials(next.postgresUrl) } : next) };
   // Drop undefined so the file stays clean.
   const clean = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined));
   const p = globalConfigPath(env);
@@ -133,6 +140,7 @@ export function writeConnectionProfile(
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const regOpt = opts?.registryDatabase !== undefined ? { registryDatabase: opts.registryDatabase } : {};
+  if (profile.backend === 'postgres') return writeGlobalConfig({ backend: 'postgres', postgresUrl: stripPostgresUrlCredentials(profile.postgresUrl), ...regOpt }, env);
   if (profile.backend === 'omni') {
     return writeGlobalConfig(
       {
@@ -158,9 +166,11 @@ export function writeConnectionProfile(
  *  matching the precedence spanner-config.ts uses for a repo's own config. */
 export function resolveGlobalDefault(env: NodeJS.ProcessEnv = process.env): GlobalSpannerConfig {
   const file = readGlobalConfig(env);
-  const envBackend = env.SPANNERCG_SPANNER_BACKEND?.trim();
+  const envBackend = env.SPANNERCG_SPANNER_BACKEND?.trim() || env.SPANNERCG_BACKEND?.trim();
+  const envPgUrl = env.SPANNERCG_POSTGRES_URL?.trim() ? stripPostgresUrlCredentials(env.SPANNERCG_POSTGRES_URL) : undefined;
   const hasEnvCloud = Boolean(env.SPANNERCG_SPANNER_INSTANCE || env.SPANNERCG_SPANNER_PROJECT);
   const backend: SpannerBackendKind | undefined =
+    envBackend === 'postgres' || envPgUrl ? 'postgres' :
     envBackend === 'cloud' || envBackend === 'omni'
       ? envBackend
       : hasEnvCloud
@@ -172,5 +182,6 @@ export function resolveGlobalDefault(env: NodeJS.ProcessEnv = process.env): Glob
     instance: env.SPANNERCG_SPANNER_INSTANCE ?? file.instance,
     registryDatabase: env.SPANNERCG_REGISTRY_DATABASE ?? file.registryDatabase,
     endpoint: env.SPANNERCG_SPANNER_ENDPOINT ?? file.endpoint,
+    ...((envPgUrl ?? file.postgresUrl) !== undefined ? { postgresUrl: envPgUrl ?? file.postgresUrl } : {}),
   };
 }
