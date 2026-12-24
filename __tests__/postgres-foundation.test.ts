@@ -226,7 +226,7 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(redactPostgresUrl('postgresql://cg_user@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user@db.internal:5432/spannercg'
     );
-    // Query parameters including `sslpassword`
+    // Query parameters including `sslpassword`, raw `@`, and raw `#` (standalone & in prose)
     expect(
       redactPostgresUrl(
         'Failed postgresql://u:topsecret@h:5432/d?sslmode=require&password=qsecret&passwd=p2&sslpassword=keysecret'
@@ -234,6 +234,25 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     ).toBe(
       'Failed postgresql://u:***@h:5432/d?sslmode=require&password=***&passwd=***&sslpassword=***'
     );
+    expect(redactPostgresUrl('postgresql://app@db:5432/app?password=P@ssword')).toBe(
+      'postgresql://app@db:5432/app?password=***'
+    );
+    expect(
+      redactPostgresUrl('postgresql://app:u_sec@db:5432/app?sslpassword=a@b#c&sslmode=require')
+    ).toBe('postgresql://app:***@db:5432/app?sslpassword=***&sslmode=require');
+    expect(redactPostgresUrl('postgresql://app@db/app?password=Pass#2024')).toBe(
+      'postgresql://app@db/app?password=***'
+    );
+    expect(
+      redactPostgresUrl(
+        'Connect failed for ("postgresql://app@db:5432/app?password=P@ssword") and <postgresql://app@db/app?sslpassword=a@b#c>.'
+      )
+    ).toBe(
+      'Connect failed for ("postgresql://app@db:5432/app?password=***") and <postgresql://app@db/app?sslpassword=***>.'
+    );
+    expect(
+      redactPostgresUrl('postgresql://a:sec1@b/c failed; fallback postgresql://u:sec2@d/e?password=Pass#2024')
+    ).toBe('postgresql://a:***@b/c failed; fallback postgresql://u:***@d/e?password=***');
 
     // libpq key=value including `sslpassword`
     expect(
@@ -386,8 +405,23 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     );
     assertRejectedWithoutSecret(
       'postgres://app:P@ss#2024@db/app',
-      'ss#2024',
+      '2024',
+      /URL fragments \("#"\)/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://app@db:5432/app?password=P@secretTail',
+      'secretTail',
       /unencoded "@"/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://app@db:5432/app?sslpassword=a@b#c',
+      'b#c',
+      /URL fragments \("#"\)/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://app@db/app?password=Pass#2024',
+      '2024',
+      /URL fragments \("#"\)/
     );
     assertRejectedWithoutSecret(
       'postgresql://admin:space secret@db.internal:5432/cg',
@@ -405,14 +439,17 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       stripPostgresUrlCredentials('postgresql://cg_app:s3cr3t@/spannercg?host=/var/run/postgresql')
     ).toBe('postgresql://cg_app@/spannercg?host=/var/run/postgresql');
 
-    for (const invalid of [
-      '',
-      'http://u:secret@host/db',
-      'postgresql://u:secret@[bad',
-      'postgresql://admin:5432/smuggled_secret@db.internal:5432/cg',
-      'postgres://app:P@ss_secret?word@db/app',
-      'postgres://app:P@ss_secret#2024@db/app',
-    ]) {
+    for (const [invalid, forbiddenLeak] of [
+      ['', 'secret'],
+      ['http://u:secret@host/db', 'secret'],
+      ['postgresql://u:secret@[bad', 'secret'],
+      ['postgresql://admin:5432/smuggled_secret@db.internal:5432/cg', 'smuggled_secret'],
+      ['postgres://app:P@ss_secret?word@db/app', 'ss_secret'],
+      ['postgres://app:P@ss_secret#2024@db/app', '2024'],
+      ['postgresql://app@db:5432/app?password=P@secretTail', 'secretTail'],
+      ['postgresql://app@db:5432/app?sslpassword=a@b#c', 'b#c'],
+      ['postgresql://app@db/app?password=Pass#2024', '2024'],
+    ] as const) {
       let stripErr: unknown;
       expect(() => {
         try {
@@ -422,8 +459,7 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
           throw err;
         }
       }).toThrow(SpannerConfigError);
-      expect((stripErr as Error).message).not.toContain('secret');
-      expect((stripErr as Error).message).not.toContain('smuggled_secret');
+      expect((stripErr as Error).message).not.toContain(forbiddenLeak);
     }
 
     expect(formatPostgresBackendLabel('postgresql://u:secret@db.internal:5432/spannercg')).toBe(

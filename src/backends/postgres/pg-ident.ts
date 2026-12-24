@@ -209,8 +209,24 @@ function redactPgUriRest(scheme: string, rest: string): string {
 }
 
 function redactQueryPasswordsInUri(uri: string): string {
+  // If `?password=` sits inside an unencoded userinfo secret before `@host`
+  // (i.e. `user:secret?password=x@host/db` with no `@` or `/` before `?`),
+  // leave `@host` intact so `redactPgUriRest` scrubs the entire userinfo.
+  const qIdx = uri.indexOf('?');
+  if (qIdx !== -1) {
+    const beforeQuery = uri.slice(0, qIdx);
+    if (
+      !beforeQuery.includes('@') &&
+      !beforeQuery.includes('/') &&
+      /^[^:]+:[^0-9]/.test(beforeQuery)
+    ) {
+      return uri;
+    }
+  }
+  // Span across `@` and `#` up to the next `&` or end of URI token so
+  // `?password=P@ssword` and `?sslpassword=a@b#c` never leak their tails.
   return uri.replace(
-    /([?&](?:password|passwd|pwd|sslpassword)=)([^&#\s]*)/gi,
+    /([?&](?:password|passwd|pwd|sslpassword)=)([^&\s]*)/gi,
     '$1***'
   );
 }
@@ -227,29 +243,32 @@ export function redactPostgresUrl(input: string): string {
 
   let out = input;
 
-  // 0. Standalone URI input (handles raw spaces + `/`, `?`, `#`, `@`, quotes, parens in password)
+  // 0. Standalone single-URI input (handles raw spaces + `/`, `?`, `#`, `@`, quotes, parens in password)
   const standaloneMatch = /^(\s*)([a-z][a-z0-9+.-]*:\/\/)([\s\S]+?)(\s*)$/i.exec(out);
   if (standaloneMatch) {
     const [, lead, scheme, body, trail] = standaloneMatch;
-    if (body!.includes('@')) {
-      const lastAt = body!.lastIndexOf('@');
-      if (!/\s/.test(body!.slice(lastAt + 1))) {
-        out = `${lead}${redactQueryPasswordsInUri(redactPgUriRest(scheme!, body!))}${trail}`;
-      }
+    const isSingleUri =
+      !/[a-z][a-z0-9+.-]*:\/\//i.test(body!) &&
+      (!/\s/.test(body!) ||
+        (body!.includes('@') && !/\s/.test(body!.slice(body!.lastIndexOf('@') + 1))));
+    if (isSingleUri) {
+      out = `${lead}${redactPgUriRest(scheme!, redactQueryPasswordsInUri(body!))}${trail}`;
     }
   }
 
-  // 1. Scrub URI tokens embedded in arbitrary logs, prose, or stack traces
-  //    Tokenizes on whitespace so `(`, `)`, quotes, `<`, `>`, or backticks inside
-  //    passwords never truncate scanning before `@host`, while preserving outer
-  //    enclosing delimiters such as `("postgres://...")` or `<postgres://...>.`.
+  // 1. Scrub URI tokens embedded in arbitrary logs, prose, or stack traces.
+  //    Uses `(?<![a-z0-9+.-])` to prevent O(n^2) scheme-suffix retries, runs
+  //    `redactQueryPasswordsInUri` BEFORE `redactPgUriRest` so `@` or `#` inside
+  //    `?password=P@ss#2024` is scrubbed before userinfo `@` scanning, and
+  //    preserves outer enclosing delimiters such as `("postgres://...")`.
   out = out.replace(
-    /(["'<`(\[]?)([a-z][a-z0-9+.-]*:\/\/)(\S+)/gi,
-    (_full, openDelim: string, scheme: string, rawTail: string) => {
+    /(?:(["'<`(\[])|(?<![a-z0-9+.-]))([a-z][a-z0-9+.-]*:\/\/)(\S+)/gi,
+    (_full, openDelim: string | undefined, scheme: string, rawTail: string) => {
+      const lead = openDelim ?? '';
       let inner = rawTail;
       let suffix = '';
-      if (openDelim) {
-        const expectedClose = CLOSING_DELIM_FOR[openDelim];
+      if (lead) {
+        const expectedClose = CLOSING_DELIM_FOR[lead];
         if (expectedClose) {
           const closeMatch = new RegExp(`(\\${expectedClose}[.,;:!?)]*)$`).exec(inner);
           if (closeMatch) {
@@ -258,22 +277,22 @@ export function redactPostgresUrl(input: string): string {
           }
         }
       }
-      const redactedUri = redactQueryPasswordsInUri(redactPgUriRest(scheme, inner));
-      return `${openDelim}${redactedUri}${suffix}`;
+      const redactedUri = redactPgUriRest(scheme, redactQueryPasswordsInUri(inner));
+      return `${lead}${redactedUri}${suffix}`;
     }
   );
 
-  // 2. Scrub any remaining URI query parameters (`?password=`, `&passwd=`, `&pwd=`, `&sslpassword=`)
+  // 2. Scrub any remaining bare query parameters (`?password=`, `&sslpassword=`, spanning `#` and `@`)
   out = out.replace(
-    /([?&](?:password|passwd|pwd|sslpassword)=)([^&#\s"'>`]*)/gi,
+    /([?&](?:password|passwd|pwd|sslpassword)=)([^&\s"'>`]*)/gi,
     '$1***'
   );
 
-  // 3. Linear-time O(N) libpq / DSN key=value scrubber:
+  // 3. Linear-time O(N) libpq / DSN key=value scrubber (excludes URI `?`/`&` query params):
   //    - Zero backtracking (`[^'\\]` / `[^"\\]` disjoint from `\\`)
   //    - Handles unterminated quotes AND trailing `\` at EOF (`\\(?:[\s\S]|$)`)
   out = out.replace(
-    /(\b(?:password|passwd|pwd|sslpassword)\s*=\s*)(?:'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|[^\s&;'"]*)/gi,
+    /(?<![?&])(\b(?:password|passwd|pwd|sslpassword)\s*=\s*)(?:'(?:\\(?:[\s\S]|$)|[^'\\])*(?:'|$)|"(?:\\(?:[\s\S]|$)|[^"\\])*(?:"|$)|[^\s&;'"]*)/gi,
     '$1***'
   );
 
@@ -450,6 +469,11 @@ export function validatePostgresUrl(
       `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": whitespace in URL must be percent-encoded.`
     );
   }
+  if (trimmed.includes('#')) {
+    throw new Ctor(
+      `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": URL fragments ("#") are not supported (percent-encode "#" as "%23" in credentials).`
+    );
+  }
 
   let parsed: URL;
   let dummyHost = false;
@@ -528,9 +552,10 @@ export function stripPostgresUrlCredentials(raw: string): string {
   const authority = authorityEnd === -1 ? withoutScheme : withoutScheme.slice(0, authorityEnd);
   const atPos = authority.indexOf('@');
   if (
+    clean.includes('#') ||
     parsed.pathname.includes('@') ||
     parsed.search.includes('@') ||
-    parsed.hash.includes('@') ||
+    parsed.hash !== '' ||
     (parsed.username === '' && totalAtCount !== 0) ||
     (parsed.username !== '' && (totalAtCount !== 1 || atPos === -1 || authority.slice(0, atPos).includes(':')))
   ) {
