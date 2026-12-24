@@ -17,7 +17,7 @@
  *      schema-qualified queries so `sampledRowOracle` runs unmodified.
  */
 
-import { describe } from 'vitest';
+import { afterAll, describe } from 'vitest';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -96,10 +96,21 @@ export interface PgTestEnvironment {
   grantReaderSchemaAccess(schemaName: string): Promise<void>;
   /** Rotate `appUser`'s password live on the server to test dynamic IAM token callbacks. */
   rotateAppPassword(newPassword: string): Promise<string>;
+  /** Close shared Postgres pools and tear down any ephemeral `$TMPDIR` `pg_ctl` cluster. */
+  stop(): Promise<void>;
 }
 
 let activeEnvPromise: Promise<PgTestEnvironment> | null = null;
 let ephemeralCleanup: (() => void) | null = null;
+
+// Registered at module import time so Vitest's LIFO `afterAll` stack executes
+// this LAST after all `describePg` / file-level `afterAll` teardown hooks finish.
+afterAll(async () => {
+  const pending = activeEnvPromise;
+  if (!pending) return;
+  const env = await pending.catch(() => null);
+  await env?.stop();
+});
 
 process.on('exit', () => {
   if (ephemeralCleanup) {
@@ -311,6 +322,12 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
           await adminPool.end();
         }
       },
+      async stop(): Promise<void> {
+        activeEnvPromise = null;
+        await import('../../src/backends/postgres/pg-pool')
+          .then((m) => m.closeAllPostgresPools())
+          .catch(() => undefined);
+      },
     };
   }
 
@@ -454,6 +471,21 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
         return u.toString();
       } finally {
         await pool.end();
+      }
+    },
+    async stop(): Promise<void> {
+      activeEnvPromise = null;
+      await import('../../src/backends/postgres/pg-pool')
+        .then((m) => m.closeAllPostgresPools())
+        .catch(() => undefined);
+      if (ephemeralCleanup) {
+        const fn = ephemeralCleanup;
+        ephemeralCleanup = null;
+        try {
+          fn();
+        } catch {
+          /* best-effort cleanup */
+        }
       }
     },
   };
