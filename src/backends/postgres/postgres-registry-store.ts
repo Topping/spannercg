@@ -56,6 +56,7 @@ import {
   asPostgresBackendError,
   chunkRowsByByteBudget,
   comparePgCCollation,
+  extractPgSqlState,
   isPgUndefinedTableError,
   resolvePgUnnestByteBudget,
   withPgTransientRetry,
@@ -238,7 +239,8 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       await store.pool.query(`SELECT 1 AS one FROM ${quotedSchema}.repos LIMIT 1`);
       return store;
     } catch (err) {
-      if (!isPgUndefinedTableError(err)) {
+      const sqlState = extractPgSqlState(err);
+      if (!isPgUndefinedTableError(err) && sqlState !== '3F000') {
         await store.close().catch(() => undefined);
         throw asPostgresBackendError(err);
       }

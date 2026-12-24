@@ -14,11 +14,11 @@
 const fs = require('fs');
 const path = require('path');
 
-// Phase 2C floor: 21 deterministic suites (18 Phase 0..2B suites + `registry-job-lifecycle-pg.test.ts`,
-// `registry-drift-chain-pg.test.ts`, `registry-failure-matrix-pg.test.ts`; plus `registry-chaos-pg.test.ts`
-// verified via `mode === 'chaos'` / `npm run test:pg:chaos` = 22 total `*-pg.test.ts` suites).
-// Ratchet upward in Phase 3 as the remaining `*-pg.test.ts` suites land.
-const EXPECTED_MIN_PG_SUITES = 21;
+// Phase 3A floor: 23 deterministic suites (21 Phase 0..2C suites + `postgres-setup-pg.test.ts` and
+// `engineer-attach-pg.test.ts`; plus `registry-chaos-pg.test.ts` verified via `mode === 'chaos'` /
+// `npm run test:pg:chaos` = 24 total `*-pg.test.ts` suites).
+// Ratchet upward in Phase 3B as the remaining `*-pg.test.ts` suites land.
+const EXPECTED_MIN_PG_SUITES = 23;
 
 const reportPath = process.argv[2] || 'pg-results.json';
 const mode = process.argv[3] || 'deterministic';

@@ -345,6 +345,11 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
           await adminPool.query(
             `GRANT SELECT ON ALL TABLES IN SCHEMA ${qSchema} TO "${roles.readerUser}"`
           );
+          await adminPool
+            .query(
+              `ALTER DEFAULT PRIVILEGES FOR ROLE "${roles.appUser}" IN SCHEMA ${qSchema} GRANT SELECT ON TABLES TO "${roles.readerUser}"`
+            )
+            .catch(() => undefined);
         } finally {
           await adminPool.end();
         }
@@ -497,6 +502,11 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
         await pool.query(
           `GRANT SELECT ON ALL TABLES IN SCHEMA ${qSchema} TO "${roles.readerUser}"`
         );
+        await pool
+          .query(
+            `ALTER DEFAULT PRIVILEGES FOR ROLE "${roles.appUser}" IN SCHEMA ${qSchema} GRANT SELECT ON TABLES TO "${roles.readerUser}"`
+          )
+          .catch(() => undefined);
       } finally {
         await pool.end();
       }

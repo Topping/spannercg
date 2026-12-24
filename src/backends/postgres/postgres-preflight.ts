@@ -33,6 +33,7 @@ import {
   redactPostgresError,
   redactPostgresUrl,
   toPgRegistrySchema,
+  validatePostgresUrl,
 } from './pg-ident';
 import { getSharedPostgresPool, type QueryResultRow } from './pg-pool';
 import {
@@ -133,6 +134,17 @@ export function postgresAuthErrorHint(
       `PostgreSQL authentication failed (${cleanMsg}). ` +
       'Verify the username and password in SPANNERCG_POSTGRES_URL / PGPASSWORD ' +
       '(or verify SPANNERCG_POSTGRES_PASSWORD_CMD if using AWS RDS IAM authentication), then retry.'
+    );
+  }
+
+  if (sqlState === '42501') {
+    if (/insufficient PostgreSQL privileges/i.test(cleanMsg)) {
+      return cleanMsg;
+    }
+    return (
+      `Insufficient PostgreSQL privileges (${cleanMsg}). ` +
+      'Writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>` and write/owner access on target schemas; ' +
+      'read-only attached users can query existing graphs but cannot run index, sync, or drop-repo.'
     );
   }
 
@@ -336,5 +348,294 @@ export async function preflightPostgres(
   } catch (err) {
     out.error = classifyPostgresPreflightError(err, cfg);
     return out;
+  }
+}
+
+export type PostgresSetupPreflightFailureKind =
+  | 'invalid-config'
+  | 'unreachable'
+  | 'auth-failed'
+  | 'unsupported-version'
+  | 'insufficient-privilege'
+  | 'registry-not-found';
+
+export interface PostgresSetupPreflightResult {
+  readonly ok: boolean;
+  readonly serverVersion?: string;
+  readonly serverVersionNum?: number;
+  readonly databaseName?: string;
+  readonly currentRole?: string;
+  readonly registrySchema?: string;
+  readonly registryExists?: boolean;
+  readonly failureKind?: PostgresSetupPreflightFailureKind;
+  readonly error?: string;
+}
+
+export interface CheckPostgresSetupPreflightOptions {
+  readonly postgresUrl: string;
+  readonly registryDatabase?: string;
+  /** When true (default, `setup`), requires `CREATE` on database and `USAGE`+`CREATE` on any existing catalog schema.
+   *  When false (`connect`), requires an existing catalog schema with `USAGE` privilege (zero `CREATE` needed). */
+  readonly requireWritePrivilege?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly pool?: PgPreflightQueryClient;
+}
+
+/**
+ * Validate PostgreSQL connectivity, server version (`>= 18`), and role privileges
+ * for `spannercg setup --backend postgres` (`requireWritePrivilege: true`) or
+ * `spannercg connect --backend postgres` (`requireWritePrivilege: false`).
+ *
+ * Uses a single read-only catalog query (100% transaction-pooler safe, zero
+ * session state, zero DDL) and scrubs credentials on every failure path.
+ */
+export async function checkPostgresSetupPreflight(
+  opts: CheckPostgresSetupPreflightOptions
+): Promise<PostgresSetupPreflightResult> {
+  const env = opts.env ?? process.env;
+  const requireWrite = opts.requireWritePrivilege !== false;
+
+  let validatedUrl: string;
+  let registrySchema: string;
+  try {
+    validatedUrl = validatePostgresUrl(opts.postgresUrl, SpannerConfigError);
+    registrySchema = toPgRegistrySchema(opts.registryDatabase);
+    quotePgSchema(registrySchema);
+  } catch (err) {
+    return {
+      ok: false,
+      failureKind: 'invalid-config',
+      error: redactPostgresError(err).message,
+    };
+  }
+
+  const coords: SpannerCoordsLike & { database?: string } = {
+    backend: 'postgres',
+    instance: 'postgres',
+    project: 'postgres',
+    postgresUrl: validatedUrl,
+    database: registrySchema,
+  };
+  const label = formatSpannerBackendLabel(coords);
+
+  let pool: PgPreflightQueryClient;
+  try {
+    pool = opts.pool ?? getSharedPostgresPool(validatedUrl, { env });
+  } catch (err) {
+    return {
+      ok: false,
+      registrySchema,
+      failureKind: 'invalid-config',
+      error: classifyPostgresPreflightError(err, coords),
+    };
+  }
+
+  try {
+    const res = await pool.query<{
+      db_name: string;
+      role_name: string;
+      ver_num: number | string;
+      ver_str: string;
+      can_create_schema: boolean;
+      reg_ns: string | null;
+      reg_has_usage: boolean | null;
+      reg_has_create: boolean | null;
+    }>(
+      `SELECT current_database() AS db_name,
+              current_user AS role_name,
+              current_setting('server_version_num')::int AS ver_num,
+              current_setting('server_version') AS ver_str,
+              has_database_privilege(current_user, current_database(), 'CREATE') AS can_create_schema,
+              to_regnamespace($1)::text AS reg_ns,
+              CASE
+                WHEN to_regnamespace($1) IS NULL THEN NULL
+                ELSE has_schema_privilege(current_user, $1, 'USAGE')
+              END AS reg_has_usage,
+              CASE
+                WHEN to_regnamespace($1) IS NULL THEN NULL
+                ELSE has_schema_privilege(current_user, $1, 'CREATE')
+              END AS reg_has_create`,
+      [registrySchema]
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      return {
+        ok: false,
+        registrySchema,
+        failureKind: 'unreachable',
+        error: `PostgreSQL preflight failed (${label}): empty server catalog response.`,
+      };
+    }
+    const verNum = Number(row.ver_num);
+    const verStr = redactPostgresUrl(String(row.ver_str));
+    const dbName = redactPostgresUrl(String(row.db_name));
+    const roleName = redactPostgresUrl(String(row.role_name));
+    const registryExists = row.reg_ns != null;
+
+    if (!Number.isFinite(verNum) || verNum < MIN_PG_SERVER_VERSION_NUM) {
+      return {
+        ok: false,
+        serverVersion: verStr,
+        serverVersionNum: verNum,
+        databaseName: dbName,
+        currentRole: roleName,
+        registrySchema,
+        registryExists,
+        failureKind: 'unsupported-version',
+        error:
+          'PostgreSQL 18 or newer is required (connected server reported PostgreSQL ' +
+          verStr +
+          '). Upgrade the PostgreSQL instance to version 18+.',
+      };
+    }
+
+    const quotedDb = '"' + dbName.replace(/"/g, '""') + '"';
+    const quotedRole = '"' + roleName.replace(/"/g, '""') + '"';
+    const quotedReg = '"' + registrySchema.replace(/"/g, '""') + '"';
+
+    if (requireWrite) {
+      if (row.can_create_schema === false) {
+        return {
+          ok: false,
+          serverVersion: verStr,
+          serverVersionNum: verNum,
+          databaseName: dbName,
+          currentRole: roleName,
+          registrySchema,
+          registryExists,
+          failureKind: 'insufficient-privilege',
+          error:
+            'Insufficient PostgreSQL privileges on ' +
+            label +
+            ': role ' +
+            quotedRole +
+            ' lacks schema-creation privileges on database ' +
+            quotedDb +
+            '. Grant writer privileges as a database administrator, then re-run `spannercg setup`:\n' +
+            '  GRANT CONNECT, CREATE, TEMPORARY ON DATABASE ' +
+            quotedDb +
+            ' TO ' +
+            quotedRole +
+            ';\n' +
+            'If you are attaching read-only as an engineer, run `spannercg connect --backend postgres` instead.',
+        };
+      }
+      if (registryExists && (row.reg_has_usage === false || row.reg_has_create === false)) {
+        return {
+          ok: false,
+          serverVersion: verStr,
+          serverVersionNum: verNum,
+          databaseName: dbName,
+          currentRole: roleName,
+          registrySchema,
+          registryExists: true,
+          failureKind: 'insufficient-privilege',
+          error:
+            'Insufficient PostgreSQL privileges on ' +
+            label +
+            ': role ' +
+            quotedRole +
+            ' lacks USAGE/CREATE privileges on existing catalog schema ' +
+            quotedReg +
+            '. Grant schema access as the schema owner or administrator:\n' +
+            '  GRANT USAGE, CREATE ON SCHEMA ' +
+            quotedReg +
+            ' TO ' +
+            quotedRole +
+            ';\n' +
+            '  GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA ' +
+            quotedReg +
+            ' TO ' +
+            quotedRole +
+            ';',
+        };
+      }
+    } else {
+      if (!registryExists) {
+        return {
+          ok: false,
+          serverVersion: verStr,
+          serverVersionNum: verNum,
+          databaseName: dbName,
+          currentRole: roleName,
+          registrySchema,
+          registryExists: false,
+          failureKind: 'registry-not-found',
+          error:
+            'Catalog schema ' +
+            quotedReg +
+            ' does not exist on ' +
+            label +
+            ' yet. Ask a platform writer to run `spannercg setup --backend postgres` (or `spannercg index`) first, or verify `--registry-db`.',
+        };
+      }
+      if (row.reg_has_usage === false) {
+        return {
+          ok: false,
+          serverVersion: verStr,
+          serverVersionNum: verNum,
+          databaseName: dbName,
+          currentRole: roleName,
+          registrySchema,
+          registryExists: true,
+          failureKind: 'insufficient-privilege',
+          error:
+            'Insufficient PostgreSQL privileges on ' +
+            label +
+            ': role ' +
+            quotedRole +
+            ' lacks USAGE privilege on catalog schema ' +
+            quotedReg +
+            '. Ask a database administrator to grant read-only access:\n' +
+            '  GRANT USAGE ON SCHEMA ' +
+            quotedReg +
+            ' TO ' +
+            quotedRole +
+            ';\n' +
+            '  GRANT ' +
+            'SELECT ON ALL TABLES IN SCHEMA ' +
+            quotedReg +
+            ' TO ' +
+            quotedRole +
+            ';',
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      serverVersion: verStr,
+      serverVersionNum: verNum,
+      databaseName: dbName,
+      currentRole: roleName,
+      registrySchema,
+      registryExists,
+    };
+  } catch (err) {
+    const authHint = postgresAuthErrorHint(err, { knownPostgresContext: true });
+    const sqlState = extractPgSqlState(err);
+    if (sqlState === '42501') {
+      return {
+        ok: false,
+        registrySchema,
+        failureKind: 'insufficient-privilege',
+        error: classifyPostgresPreflightError(err, coords),
+      };
+    }
+    if (authHint) {
+      return {
+        ok: false,
+        registrySchema,
+        failureKind: 'auth-failed',
+        error: authHint,
+      };
+    }
+    return {
+      ok: false,
+      registrySchema,
+      failureKind: 'unreachable',
+      error: classifyPostgresPreflightError(err, coords),
+    };
   }
 }

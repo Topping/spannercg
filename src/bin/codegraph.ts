@@ -767,11 +767,14 @@ async function pushToSpannerIfConfigured(
  */
 async function runConnectFlow(opts: {
   reconfigure?: boolean;
+  backend?: string;
+  postgresUrl?: string;
   project?: string;
   instance?: string;
   registryDatabase?: string;
   nonInteractive?: boolean;
 }): Promise<void> {
+  if (await (await import('../setup/postgres')).tryHandlePostgresConnectCli(opts, importESM)) return;
   const clack = await importESM('@clack/prompts');
   const { Gcloud } = await import('../setup/gcloud');
   const { readGlobalConfig, writeGlobalConfig } = await import('../setup/global-config');
@@ -824,16 +827,20 @@ program
   .command('connect')
   .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
+  .option('--backend <backend>', 'Backend kind: "cloud" or "postgres"')
+  .option('--postgres-url <url>', 'PostgreSQL 18+ connection URL (for --backend postgres)')
   .option('--project <id>', 'Google Cloud project id')
   .option('--instance <id>', 'Google Cloud Spanner instance id')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string }) => {
+  .action(async (opts: { reconfigure?: boolean; backend?: string; postgresUrl?: string; project?: string; instance?: string; registryDb?: string }) => {
     await runConnectFlow({
       reconfigure: opts.reconfigure,
+      backend: opts.backend,
+      postgresUrl: opts.postgresUrl,
       project: opts.project,
       instance: opts.instance,
       registryDatabase: opts.registryDb,
-      nonInteractive: Boolean((opts.project && opts.instance) || !process.stdin.isTTY),
+      nonInteractive: Boolean((opts.project && opts.instance) || opts.postgresUrl || !process.stdin.isTTY),
     });
   });
 
@@ -844,10 +851,11 @@ program
  */
 program
   .command('setup')
-  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner or local Spanner Omni)')
+  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner, local Spanner Omni, or PostgreSQL 18+)')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
-  .option('--backend <backend>', 'Backend kind: "cloud" or "omni"')
+  .option('--backend <backend>', 'Backend kind: "cloud", "omni", or "postgres"')
   .option('--endpoint <host:port>', 'Local Spanner Omni loopback endpoint (e.g. localhost:15000)')
+  .option('--postgres-url <url>', 'PostgreSQL 18+ connection URL (for --backend postgres)')
   .option('--project <id>', 'Google Cloud project id (for --backend cloud)')
   .option('--instance <id>', 'Google Cloud Spanner instance id (for --backend cloud)')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
@@ -856,11 +864,13 @@ program
     reconfigure?: boolean;
     backend?: string;
     endpoint?: string;
+    postgresUrl?: string;
     project?: string;
     instance?: string;
     registryDb?: string;
     provision?: boolean;
   }) => {
+    if (await (await import('../setup/postgres')).tryHandlePostgresSetupCli({ ...opts, hasOmniTarget: Boolean(opts.endpoint?.trim()) }, importESM)) return;
     const { validateSetupFlags, runOmniSetup } = await import('../setup/omni');
     const validated = validateSetupFlags(opts);
     if (!validated.ok) {
@@ -913,9 +923,11 @@ program
           { value: 'connect', label: 'Connect this machine to my team’s shared instance', hint: 'engineer — read the shared graphs, no provisioning' },
           { value: 'provision', label: 'Provision or manage the shared instance', hint: 'platform team — create/verify the Spanner instance' },
           { value: 'omni', label: 'Use local Spanner Omni (Docker on this machine)', hint: 'single-machine local Spanner — no GCP project or ADC needed' },
+          { value: 'postgres', label: 'Use PostgreSQL 18+ (self-hosted or AWS RDS / Aurora)', hint: 'shared or local PostgreSQL — no GCP project or ADC needed' },
         ],
       });
       if (clack.isCancel(picked)) return;
+      if (picked === 'postgres') { await (await import('../setup/postgres')).tryHandlePostgresSetupCli({ ...opts, backend: 'postgres' }, importESM, true); return; }
       mode = picked as 'connect' | 'provision' | 'omni';
     }
 
