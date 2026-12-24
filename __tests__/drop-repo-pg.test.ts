@@ -28,7 +28,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { quotePgSchema, toPgRegistrySchema } from '../src/backends/postgres/pg-ident';
-import { closeAllPostgresPools } from '../src/backends/postgres/pg-pool';
 import { SpannerStore, type SpannerStoreOptions } from '../src/db/spanner-store';
 import { executeDropRepo, planDropRepo } from '../src/registry/drop-repo';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
@@ -298,7 +297,6 @@ describePg('drop-repo against live PostgreSQL', () => {
     await r.dropDatabase().catch(() => undefined);
     await r.close().catch(() => undefined);
     await reg?.close().catch(() => undefined);
-    await closeAllPostgresPools();
     await pgEnv.stop();
   }, 120_000);
 

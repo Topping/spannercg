@@ -28,7 +28,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { quotePgSchema } from '../src/backends/postgres/pg-ident';
-import { closeAllPostgresPools } from '../src/backends/postgres/pg-pool';
 import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
 import { SpannerStore, type SpannerStoreOptions } from '../src/db/spanner-store';
 import { ToolHandler } from '../src/mcp/tools';
@@ -202,7 +201,6 @@ describePg('stored source bodies over live PostgreSQL', () => {
     await regCleanup.dropDatabase().catch(() => undefined);
     await regCleanup.close().catch(() => undefined);
 
-    await closeAllPostgresPools();
     await pgEnv.stop();
   }, 60_000);
 

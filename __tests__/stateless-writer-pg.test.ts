@@ -27,7 +27,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CodeGraph } from '../src/index';
-import { closeAllPostgresPools } from '../src/backends/postgres/pg-pool';
 import type { QueryBuilder } from '../src/db/queries';
 import { pushGraphToSpanner } from '../src/db/spanner-push';
 import { SpannerStore, type SpannerStoreOptions } from '../src/db/spanner-store';
@@ -211,7 +210,6 @@ afterAll(async () => {
     await reg.dropDatabase().catch(() => undefined);
     await reg.close().catch(() => undefined);
   }
-  await closeAllPostgresPools();
   await pgEnv.stop();
 });
 

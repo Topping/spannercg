@@ -30,7 +30,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import CodeGraph from '../src/index';
 import { comparePgCCollation } from '../src/backends/postgres/postgres-graph-store';
-import { closeAllPostgresPools, getActivePostgresPoolCount } from '../src/backends/postgres/pg-pool';
+import { getActivePostgresPoolCount } from '../src/backends/postgres/pg-pool';
 import { compareEdgesCanonical } from '../src/db/driver';
 import { QueryBuilder } from '../src/db/queries';
 import { hydrateScratchFromRemote, hydrateDirtyFilesForPush } from '../src/db/spanner-hydrate';
@@ -77,6 +77,7 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
   });
 
   afterAll(async () => {
+    if (!pgEnv) return;
     for (const schema of createdSchemas) {
       const cleanup = SpannerStore.open({
         backend: 'postgres',
@@ -87,7 +88,7 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       await cleanup.dropDatabase().catch(() => undefined);
       await cleanup.close().catch(() => undefined);
     }
-    await closeAllPostgresPools();
+    await pgEnv.stop();
   });
 
   it('serializes concurrent Promise.all SpannerStore.create calls on the same schema without catalog races, survives non-superuser pg_trgm SAVEPOINT rollback, and creates idx_nodes_name_trgm when pg_trgm is installed', async () => {

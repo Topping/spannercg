@@ -37,7 +37,7 @@ import { types as pgGlobalTypes } from 'pg';
 import { CodeGraph } from '../src/index';
 import { comparePgCCollation } from '../src/backends/postgres/postgres-graph-store';
 import { quotePgSchema, toPgRegistrySchema } from '../src/backends/postgres/pg-ident';
-import { closeAllPostgresPools, getSharedPostgresPool } from '../src/backends/postgres/pg-pool';
+import { getSharedPostgresPool } from '../src/backends/postgres/pg-pool';
 import { compareEdgesCanonical } from '../src/db/driver';
 import { QueryBuilder } from '../src/db/queries';
 import { hydrateDirtyFilesForPush, hydrateScratchFromRemote } from '../src/db/spanner-hydrate';
@@ -166,6 +166,9 @@ function writeFixtureV1(root: string): string {
       '    return `${currency}:${formatted}`;',
       '  }',
       '}',
+      'export function sharedCurrencyValidator(cents: number): boolean {',
+      '  return cents > 0;',
+      '}',
       '',
     ].join('\n')
   );
@@ -173,14 +176,15 @@ function writeFixtureV1(root: string): string {
   fs.writeFileSync(
     path.join(root, 'src', 'payments', 'processor.ts'),
     [
-      "import { formatMoney, type PaymentGateway } from './types';",
+      "import { formatMoney, sharedCurrencyValidator, type PaymentGateway } from './types';",
       "import { StripePaymentGateway } from './gateway';",
-      'export async function processCheckout(orderId: string, cents: number): Promise<string> {',
+      'export function processCheckout(orderId: string, cents: number): string {',
       '  const gw: PaymentGateway = new StripePaymentGateway();',
       '  const label = formatMoney(cents);',
+      '  sharedCurrencyValidator(cents);',
       '  auditHookFuture(orderId);',
-      '  unindexedTelemetryPing(label);',
-      "  return gw.authorize(cents, 'USD');",
+      "  void gw.authorize(cents, 'USD');",
+      '  return label;',
       '}',
       '',
     ].join('\n')
@@ -266,12 +270,6 @@ function writeFixtureV1(root: string): string {
       scipOcc(0, SCIP_SYMS.legacyV1Charge, 1, 16, 34),
       scipOcc(1, SCIP_SYMS.extLegacyGateway, 0, 2, 22),
     ]),
-    scipDoc('src/payments/processor.ts', [
-      scipOcc(2, SCIP_SYMS.processCheckout, 1, 22, 37),
-      scipOcc(3, SCIP_SYMS.stripeGatewayClass, 0, 33, 53),
-      scipOcc(4, SCIP_SYMS.formatMoney, 0, 16, 27),
-      scipOcc(7, SCIP_SYMS.stripeGatewayAuthorize, 0, 12, 21),
-    ]),
   ]);
   const scipPath = path.join(root, 'index.scip');
   fs.writeFileSync(scipPath, scipBuf);
@@ -279,7 +277,9 @@ function writeFixtureV1(root: string): string {
 }
 
 function applyMutationV2(root: string): string {
-  // 1. Shift & touch supertype file `src/payments/types.ts` (exercises supertype -> implementer family hydration)
+  // 1. Shift & touch supertype file `src/payments/types.ts` (exercises supertype -> implementer
+  //    family hydration AND moves `sharedCurrencyValidator` here from deleted `legacy.ts` so
+  //    unchanged `processor.ts` enters `push_dirty_files` and exercises `hydrateDirtyFilesForPush`!)
   fs.writeFileSync(
     path.join(root, 'src', 'payments', 'types.ts'),
     [
@@ -290,6 +290,9 @@ function applyMutationV2(root: string): string {
       '}',
       'export function formatMoney(cents: number): string {',
       '  return `$${(cents / 100).toFixed(2)}`;',
+      '}',
+      'export function sharedCurrencyValidator(cents: number): boolean {',
+      '  return cents >= 0;',
       '}',
       '',
     ].join('\n')
@@ -314,6 +317,9 @@ function applyMutationV2(root: string): string {
       '    externalStripeRefund(txId, formatted, refundFee);',
       '    return txId.length > 0;',
       '  }',
+      '}',
+      'export function sharedCurrencyValidator(cents: number): boolean {',
+      '  return cents > 0;',
       '}',
       '',
     ].join('\n')
@@ -391,12 +397,6 @@ function applyMutationV2(root: string): string {
     scipDoc('src/payments/audit_hook.ts', [
       scipOcc(0, SCIP_SYMS.auditHookFuture, 1, 16, 31),
     ]),
-    scipDoc('src/payments/processor.ts', [
-      scipOcc(2, SCIP_SYMS.processCheckout, 1, 22, 37),
-      scipOcc(3, SCIP_SYMS.stripeGatewayClass, 0, 33, 53),
-      scipOcc(4, SCIP_SYMS.formatMoney, 0, 16, 27),
-      scipOcc(7, SCIP_SYMS.stripeGatewayAuthorize, 0, 12, 21),
-    ]),
   ]);
   const scipPath = path.join(root, 'index.scip');
   fs.writeFileSync(scipPath, scipBuf);
@@ -436,7 +436,6 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
     await rCleanup.dropDatabase().catch(() => undefined);
     await rCleanup.close().catch(() => undefined);
 
-    await closeAllPostgresPools();
     await pgEnv.stop();
   });
 
@@ -588,7 +587,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
         database: graphSchema,
         postgresUrl: pgEnv.appUrl,
       });
-      let hydratedScopePaths: string[] = [];
+      let hydratedScopePaths = new Set<string>();
       let productHydratedFiles: string[] = [];
       let productHydratedNodes: string[] = [];
       let productHydratedEdges: string[] = [];
@@ -628,15 +627,15 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
 
         // Capture natural-key rows from the product-hydrated scratch SQLite DB across the full
         // file inventory and all hydrated/changed/added/dirty-rebound files:
-        hydratedScopePaths = [
-          ...new Set([
-            ...hydStats.changed,
-            'src/payments/audit_hook.ts',
-            'go/ledger/audit.go',
-            ...dirtyFilesBeforeCompletion,
-          ]),
-        ].sort();
-        const ph = hydratedScopePaths.map(() => '?').join(',');
+        hydratedScopePaths = new Set([
+          ...hydStats.changed,
+          'src/payments/audit_hook.ts',
+          'go/ledger/audit.go',
+          ...dirtyFilesBeforeCompletion,
+        ]);
+        expect(hydratedScopePaths.has('src/payments/processor.ts')).toBe(true);
+        const scopeList = [...hydratedScopePaths].sort();
+        const ph = scopeList.map(() => '?').join(',');
 
         productHydratedFiles = deltaRaw
           .prepare('SELECT path, language FROM files ORDER BY path')
@@ -648,7 +647,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              FROM nodes WHERE file_path IN (${ph})
              ORDER BY file_path, start_line, kind, name`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
         productHydratedEdges = deltaRaw
           .prepare(
@@ -658,7 +657,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              WHERE s.file_path IN (${ph})
              ORDER BY src, tgt, kind, line, prov`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
         productHydratedRefs = deltaRaw
           .prepare(
@@ -666,8 +665,14 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              FROM unresolved_refs WHERE file_path IN (${ph})
              ORDER BY file_path, line, col, reference_name`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
+        // Also confirm the pulled `auditHookFuture` retry ref on `processor.ts` resolved & left unresolved_refs:
+        expect(
+          deltaRaw
+            .prepare("SELECT 1 FROM unresolved_refs WHERE reference_name = 'auditHookFuture'")
+            .all()
+        ).toEqual([]);
       } finally {
         await preSyncStore.close();
         deltaCg.destroy();
@@ -722,7 +727,8 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
 
         // Verify product-hydrated `--no-local-state` scratch SQLite (`hydrateScratchFromRemote` +
         // `sync` + `hydrateDirtyFilesForPush`) matches reference SQLite 100% across its hydrated scope!
-        const ph = hydratedScopePaths.map(() => '?').join(',');
+        const scopeList = [...hydratedScopePaths].sort();
+        const ph = scopeList.map(() => '?').join(',');
         const refScopeFiles = refRaw
           .prepare('SELECT path, language FROM files ORDER BY path')
           .all()
@@ -733,7 +739,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              FROM nodes WHERE file_path IN (${ph})
              ORDER BY file_path, start_line, kind, name`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
         const refScopeEdges = refRaw
           .prepare(
@@ -743,7 +749,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              WHERE s.file_path IN (${ph})
              ORDER BY src, tgt, kind, line, prov`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
         const refScopeRefs = refRaw
           .prepare(
@@ -751,7 +757,7 @@ describePg('Phase 2A Triple-Oracle Parity, Search Fallback, Canonical Edge Order
              FROM unresolved_refs WHERE file_path IN (${ph})
              ORDER BY file_path, line, col, reference_name`
           )
-          .all(...hydratedScopePaths)
+          .all(...scopeList)
           .map((r) => JSON.stringify(r));
 
         expect(productHydratedFiles).toEqual(refScopeFiles);

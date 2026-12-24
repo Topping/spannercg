@@ -70,13 +70,14 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
   });
 
   afterAll(async () => {
+    if (!pgEnv) return;
     const pool = createPostgresPool(pgEnv.appUrl, { max: 2 });
     try {
       await pool.query(`DROP SCHEMA IF EXISTS ${quotePgSchema(graphSchema)} CASCADE`);
       await pool.query(`DROP SCHEMA IF EXISTS ${quotePgSchema(toPgRegistrySchema(regDbSlug))} CASCADE`);
     } finally {
       await pool.end().catch(() => undefined);
-      await closeAllPostgresPools();
+      await pgEnv.stop();
     }
   });
 
