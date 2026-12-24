@@ -34,13 +34,14 @@ This repository is an **AI-built and AI-maintained private fork** of [`cloudspan
 
 - **Node 24 via `nvm`:** Non-interactive subagent shells may need `. "$HOME/.nvm/nvm.sh"` before `node`/`npm` if `~/.nvm` is not yet on inherited `PATH`. Never invoke Windows `node.exe` under WSL2.
 - **Local Sandboxed PostgreSQL:** `__tests__/helpers/pg-test-env.ts` automatically boots an unprivileged ephemeral `pg_ctl` cluster in `$TMPDIR` on a loopback port when `SPANNERCG_POSTGRES_URL` is unset (zero Docker socket needed, safe across parallel `git worktree`s, and compatible with `__tests__/helpers/egress-guard.cjs`).
-- **Key Scripts:**
+- **Key Scripts (Zero-Bloat Quiet Output on Pass, Distilled Diffs on Fail):**
+  - **NEVER run raw `npx vitest run` or `npm test`** — raw Vitest TTY spinners emit megabytes of ANSI redraw frames that bloat agent context windows. Always use the quiet wrappers below (`scripts/dev/run-quiet.mjs`), which emit 1 line per passing stage and print ONLY failing test assertions/coverage errors on failure:
   - `bash scripts/dev/bootstrap-check.sh` — Check workstation readiness (`node` v24, `pg_ctl`, `upstream` remote).
   - `npm run build` — Compile TypeScript (including `PublicSurface<SpannerStore>` conformance) & copy SQL/WASM assets.
   - `npm run check:diff` — Verify upstream touchpoint allowlist & `<= 120` LOC diff budget against `upstream/main`.
-  - `npm test` — Run fast unit tests + architecture guards.
-  - `npm run test:pg` — Run real-PostgreSQL integration suites + `pg-gate.cjs` anti-skip verifier.
-  - `npm run verify:fork` — Run the full mandatory verification pipeline before committing/merging.
+  - `npm run test:quiet -- __tests__/<file>.test.ts` — Fast targeted test execution (1-line `PASS` summary, or exact failing assertion diff + `/tmp` log pointer).
+  - `npm run test:pg` — Run real-PostgreSQL integration suites quietly + `pg-gate.cjs` anti-skip verifier.
+  - `npm run verify:fork` — Run the full mandatory verification pipeline quietly before committing/merging.
 
 ---
 
@@ -54,11 +55,21 @@ This repository is an **AI-built and AI-maintained private fork** of [`cloudspan
 
 ---
 
-## 4. Multi-Agent Worktree & Review Protocol
+## 4. Clean-Context Multi-Agent Orchestration Protocol
 
-1. **Isolate Edits:** Execute multi-file feature slices in isolated `git worktree` branches (`claude-bridge/<task_id>` or feature branches). Each worktree gets its own `$TMPDIR` `pg_ctl` instance automatically.
-2. **Adversarial Cross-Review:** Before merging a feature branch or upstream sync into `main`, run a read-only review checking:
-   - `node scripts/ci/check-upstream-diff.mjs` passes;
-   - Zero session-level state (`SET search_path`, session advisory locks, unprepared session temp tables) that breaks AWS RDS Proxy / PgBouncer transaction pooling;
-   - Canonical edge sort order (`compareEdgesCanonical`) and idempotent `ON CONFLICT` writes;
-   - Secret/password redaction across all error messages, logs, and config persistence.
+> **Workspace Precedence:** For this repository, this 3-tier split overrides any global fallback rule routing implementation worktrees to `claude-bridge`.
+
+1. **Tier 1 — Main Gemini Orchestrator = Thin Context Coordinator:**
+   - Never read large `src/` files (`> 200` lines), edit implementation/test code, or run full test suites directly in the top-level orchestrator conversation. Track only `docs/postgres/IMPLEMENTATION_TRACKER.md`, `git status`, and `git log --oneline`.
+2. **Tier 2 — Gemini Subagents = Code & Test Implementers (`define_subagent` / `invoke_subagent`):**
+   - Delegate each vertical feature/test slice to a dedicated Gemini implementer subagent (`EnableWriteTools: true`, `EnableMCPTools: false`) so all file reads, compiler iterations, and test loops stay in disposable subagent contexts.
+   - Run sequential slices with `Workspace: "inherit"` (reusing `node_modules/`), or parallel disjoint slices with `Workspace: "share"` (symlinking `node_modules` from the main checkout).
+   - Subagents must use `npm run test:quiet -- <file>` and `npm run verify:fork`, commit cleanly on the target branch, and return a `<= 25`-line structured receipt.
+3. **Tier 3 — Claude Bridge = Dedicated Read-Only Adversarial Reviewer (`claude-bridge`):**
+   - Wrap `claude-bridge` calls inside a thin MCP-waiter subagent (`EnableWriteTools: false`, `EnableMCPTools: true`) calling `claude_start` (`workspace_mode: "inherit"`, `permission_profile: "readonly"`, `effort: "high"`) + `claude_wait`, returning only `VERDICT: PASS | CHANGES_REQUIRED` and numbered findings so MCP polling logs never enter the main orchestrator. Never use `claude-bridge` for `workspace_mode: "worktree"` edits unless Gemini hits a hard quota limit.
+   - On `CHANGES_REQUIRED`, route findings to a Gemini implementer subagent to fix + commit, re-verify via `claude_send` on the same `task_id` until `VERDICT: PASS`, and call `claude_cleanup`.
+   - Every milestone slice must pass Claude's read-only audit checking:
+     - `node scripts/ci/check-upstream-diff.mjs` compliance;
+     - Zero session-level state (`SET search_path`, session advisory locks) that breaks AWS RDS Proxy / PgBouncer transaction pooling;
+     - Canonical edge sort order (`compareEdgesCanonical`), `OID 20` numeric typing, `pg` `connectionString` clobber avoidance, and idempotent `ON CONFLICT` writes;
+     - Secret/password redaction across all error messages, logs, and config persistence.
