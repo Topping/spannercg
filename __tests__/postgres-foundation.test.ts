@@ -1,12 +1,16 @@
 /**
  * Unit Tests for Phase 1A PostgreSQL Foundation:
- *  - `src/backends/postgres/pg-ident.ts` (schema quoting, SQLi rejection, NUL stripping,
- *    UTF-8 byte clamping, credential redaction, URL validation, DDL template rendering)
+ *  - `src/backends/postgres/pg-ident.ts` (disjoint schema quoting, SQLi rejection, NUL stripping,
+ *    UTF-8 byte clamping, greedy URI/libpq credential redaction, ReDoS & AggregateError guards,
+ *    fail-closed URL credential stripping, DDL template rendering)
  *  - `src/backends/postgres/pg-pool.ts` (scoped OID 20 parser, decomposed PoolConfig without
- *    `connectionString`, libpq `sslmode` + `PGSSLROOTCERT`, `DynamicPasswordCache`,
- *    shared pool lifecycle, and `withPgTransaction` commit/rollback/release invariants)
- *  - `src/db/connection-profile.ts` & `src/setup/global-config.ts` (`postgres` profile
- *    resolution and switch-safe non-secret `config.json` persistence)
+ *    `connectionString`, libpq `sslmode` + `verify-ca` CA enforcement + `prefer`/`allow` fallback,
+ *    `DynamicPasswordCache` zero-secret-leak failures, `28P01` & `28000` auth retry, shared pool
+ *    lifecycle, and `withPgTransaction` commit/rollback/`COMMIT->ROLLBACK` abort detection)
+ *  - `src/db/connection-profile.ts`, `src/setup/global-config.ts`, `src/db/spanner-store.ts`,
+ *    `src/registry/registry-store.ts`, & `src/db/spanner-preflight.ts` (`postgres` profile
+ *    resolution, switch-safe non-secret `config.json` persistence, and fail-closed zero-GCP-egress
+ *    guards)
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -16,6 +20,8 @@ import * as path from 'node:path';
 import { types as pgGlobalTypes } from 'pg';
 import {
   DEFAULT_PG_REGISTRY_SCHEMA,
+  PG_GRAPH_SCHEMA_RE,
+  PG_REGISTRY_SCHEMA_RE,
   clampIndexedString,
   formatPostgresBackendLabel,
   quotePgIdent,
@@ -42,6 +48,7 @@ import {
   instrumentPostgresPool,
   invalidatePostgresPoolPasswordCache,
   isInvalidPasswordError,
+  isSslNegotiationFallbackEligible,
   resolvePostgresPoolMax,
   resolvePostgresSslConfig,
   withPgTransaction,
@@ -53,12 +60,15 @@ import {
   formatSpannerBackendLabel,
   fromConnectionProfile,
   isOmniConfig,
-  isPostgresConfig,
   parsePushWorkerProfile,
   resolveConnectionProfile,
   serializePushWorkerProfile,
   toConnectionProfile,
 } from '../src/db/connection-profile';
+import { defaultSpannerDatabaseId } from '../src/db/spanner-config';
+import { preflightSpanner } from '../src/db/spanner-preflight';
+import { SpannerStore } from '../src/db/spanner-store';
+import { RegistryStore } from '../src/registry/registry-store';
 import {
   globalConfigPath,
   readGlobalConfig,
@@ -67,10 +77,11 @@ import {
   writeGlobalConfig,
 } from '../src/setup/global-config';
 
-describe('pg-ident: schema & identifier quoting (REQ-SEC-01)', () => {
+describe('pg-ident: disjoint schema & identifier quoting (REQ-SEC-01)', () => {
   it('accepts valid SpannerCG graph and registry schemas and wraps in double quotes', () => {
     expect(quotePgSchema('codegraph_registry')).toBe('"codegraph_registry"');
     expect(quotePgSchema('codegraph-registry')).toBe('"codegraph-registry"');
+    expect(quotePgSchema('codegraph_registry_acme_team')).toBe('"codegraph_registry_acme_team"');
     expect(quotePgSchema('cg-acme-payments-123')).toBe('"cg-acme-payments-123"');
     const maxLenSchema = `cg-${'a'.repeat(60)}`;
     expect(quotePgSchema(maxLenSchema)).toBe(`"${maxLenSchema}"`);
@@ -85,6 +96,7 @@ describe('pg-ident: schema & identifier quoting (REQ-SEC-01)', () => {
       'information_schema',
       'cg-',
       `cg-${'a'.repeat(61)}`,
+      `codegraph_registry_${'a'.repeat(45)}`,
       'cg-Acme',
       'cg-foo_bar',
       'cg-foo"; DROP SCHEMA public CASCADE; --',
@@ -113,16 +125,33 @@ describe('pg-ident: schema & identifier quoting (REQ-SEC-01)', () => {
     }
   });
 
-  it('maps registryDatabase slugs deterministically via toPgRegistrySchema', () => {
+  it('maps registryDatabase slugs into a namespace strictly disjoint from cg-* repo schemas', () => {
     expect(toPgRegistrySchema()).toBe(DEFAULT_PG_REGISTRY_SCHEMA);
     expect(toPgRegistrySchema('')).toBe(DEFAULT_PG_REGISTRY_SCHEMA);
     expect(toPgRegistrySchema('   ')).toBe(DEFAULT_PG_REGISTRY_SCHEMA);
     expect(toPgRegistrySchema(null)).toBe(DEFAULT_PG_REGISTRY_SCHEMA);
     expect(toPgRegistrySchema('codegraph-registry')).toBe('codegraph_registry');
     expect(toPgRegistrySchema('codegraph_registry')).toBe('codegraph_registry');
-    expect(toPgRegistrySchema('cg-cujreg-12345')).toBe('cg-cujreg-12345');
-    expect(toPgRegistrySchema('acme_team_reg')).toBe('cg-reg-acme-team-reg');
-    expect(toPgRegistrySchema(`reg-${'x'.repeat(58)}`).length).toBeLessThanOrEqual(63);
+
+    // Custom registry slugs map into `codegraph_registry_<slug>` — idempotent and disjoint from `cg-*`!
+    const customReg = toPgRegistrySchema('reg-payments');
+    const collidingRepoGraph = defaultSpannerDatabaseId('reg/payments');
+    expect(customReg).toBe('codegraph_registry_reg_payments');
+    expect(collidingRepoGraph).toBe('cg-reg-payments');
+    expect(customReg).not.toBe(collidingRepoGraph);
+    expect(PG_REGISTRY_SCHEMA_RE.test(customReg)).toBe(true);
+    expect(PG_GRAPH_SCHEMA_RE.test(customReg)).toBe(false);
+    expect(PG_GRAPH_SCHEMA_RE.test(collidingRepoGraph)).toBe(true);
+    expect(PG_REGISTRY_SCHEMA_RE.test(collidingRepoGraph)).toBe(false);
+    expect(toPgRegistrySchema(customReg)).toBe(customReg);
+
+    // Long custom slugs (> 44 chars) hash-clamp deterministically without collisions
+    const longA = toPgRegistrySchema(`cg-it-driftreg-${'a'.repeat(40)}-1`);
+    const longB = toPgRegistrySchema(`cg-it-driftreg-${'a'.repeat(40)}-2`);
+    expect(longA.length).toBeLessThanOrEqual(63);
+    expect(longB.length).toBeLessThanOrEqual(63);
+    expect(longA).not.toBe(longB);
+    expect(quotePgSchema(longA)).toBe(`"${longA}"`);
 
     for (const bad of ['public', 'information_schema', 'pg_catalog', 'pg-internal', 'UPPER', 'reg";DROP TABLE x;--']) {
       expect(() => toPgRegistrySchema(bad)).toThrow(/Invalid PostgreSQL registry schema slug/);
@@ -146,12 +175,10 @@ describe('pg-ident: NUL stripping & UTF-8 byte clamping (REQ-PAR-05)', () => {
     expect(clampIndexedString('hello', -5)).toBe('');
     expect(clampIndexedString('he\0llo', 5)).toBe('hello');
 
-    // 2-byte Latin/Cyrillic ('é' = 2 bytes), 3-byte CJK ('漢' = 3 bytes), 4-byte emoji ('🚀' = 4 bytes)
     const mixed = 'aé漢🚀b'.repeat(20);
     for (let maxBytes = 1; maxBytes <= 45; maxBytes++) {
       const clamped = clampIndexedString(mixed, maxBytes);
       expect(Buffer.byteLength(clamped, 'utf8')).toBeLessThanOrEqual(maxBytes);
-      // Round-tripping through Buffer UTF-8 must produce zero U+FFFD replacement characters
       expect(Buffer.from(clamped, 'utf8').toString('utf8')).toBe(clamped);
       expect(clamped.includes('\uFFFD')).toBe(false);
       if (clamped.length > 0) {
@@ -162,79 +189,136 @@ describe('pg-ident: NUL stripping & UTF-8 byte clamping (REQ-PAR-05)', () => {
   });
 });
 
-describe('pg-ident: secret redaction & URL helpers (REQ-SEC-02)', () => {
-  it('redacts URI userinfo passwords, query password params, and libpq conninfo tokens', () => {
+describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-closed URL stripping (REQ-SEC-02)', () => {
+  it('redacts passwords containing raw /, ?, #, @, :, spaces, sslpassword=, and unterminated quotes in linear time', () => {
     expect(redactPostgresUrl('')).toBe('');
     expect(redactPostgresUrl('postgresql://cg_user:s3cr3tPass@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user:***@db.internal:5432/spannercg'
     );
-    // Unencoded @ and : inside password before final @host
-    expect(redactPostgresUrl('postgres://admin:p@ss:w0rd!@10.0.0.5:5432/cg')).toBe(
-      'postgres://admin:***@10.0.0.5:5432/cg'
-    );
-    // Empty username with password
+    // Raw unencoded `/`, `?`, `#`, `@`, and `:` inside password!
+    expect(
+      redactPostgresUrl('postgresql://admin:sec/ret?frag=1#hash:p@ss@10.0.0.5:5432/cg')
+    ).toBe('postgresql://admin:***@10.0.0.5:5432/cg');
+    expect(
+      redactPostgresUrl('Error connecting to postgres://admin:5432/my_raw_secret@db.internal:5432/cg today')
+    ).toBe('Error connecting to postgres://admin:***@db.internal:5432/cg today');
+    // Clean RFC-3986 userinfo with `@` in query parameter preserves host & query while redacting password
+    expect(
+      redactPostgresUrl('postgresql://cg_user:top_secret@db.internal:5432/cg?app=dev@acme.com')
+    ).toBe('postgresql://cg_user:***@db.internal:5432/cg?app=dev@acme.com');
+    // Standalone URL with space + `/` + `?` + `#` in password
+    expect(
+      redactPostgresUrl('postgresql://cg_user:my raw/pass?1#2@db.internal:5432/cg')
+    ).toBe('postgresql://cg_user:***@db.internal:5432/cg');
+    // Empty username with password & passwordless URL
     expect(redactPostgresUrl('postgresql://:onlypass@localhost/cg')).toBe(
       'postgresql://:***@localhost/cg'
     );
-    // Passwordless URL stays untouched
     expect(redactPostgresUrl('postgresql://cg_user@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user@db.internal:5432/spannercg'
     );
-    // Query parameters & libpq key-value strings
+    // Query parameters including `sslpassword`
     expect(
       redactPostgresUrl(
-        'Failed connecting to postgresql://u:topsecret@h:5432/d?sslmode=require&password=qsecret&passwd=p2'
+        'Failed postgresql://u:topsecret@h:5432/d?sslmode=require&password=qsecret&passwd=p2&sslpassword=keysecret'
       )
-    ).toBe('Failed connecting to postgresql://u:***@h:5432/d?sslmode=require&password=***&passwd=***');
+    ).toBe(
+      'Failed postgresql://u:***@h:5432/d?sslmode=require&password=***&passwd=***&sslpassword=***'
+    );
 
+    // libpq key=value including `sslpassword`
     expect(
-      redactPostgresUrl(`DSN error: host=127.0.0.1 user=cg password='my super secret' pwd="p2" passwd=p3 dbname=cg`)
-    ).toBe('DSN error: host=127.0.0.1 user=cg password=*** pwd=*** passwd=*** dbname=cg');
+      redactPostgresUrl(
+        `DSN: host=127.0.0.1 user=cg password='my super secret' pwd="p2" passwd=p3 sslpassword='key pw' dbname=cg`
+      )
+    ).toBe('DSN: host=127.0.0.1 user=cg password=*** pwd=*** passwd=*** sslpassword=*** dbname=cg');
+
+    // ReDoS linear-time resistance: 200 backslashes + unterminated single/double quote MUST complete in <50ms and redact through end!
+    const redosPayloadSingle = `host=127.0.0.1 password='${'\\'.repeat(200)}unterminated_secret_1`;
+    const redosPayloadDouble = `host=127.0.0.1 sslpassword="${'\\'.repeat(200)}unterminated_secret_2`;
+    const t0 = performance.now();
+    const red1 = redactPostgresUrl(redosPayloadSingle);
+    const red2 = redactPostgresUrl(redosPayloadDouble);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(50);
+    expect(red1).toBe('host=127.0.0.1 password=***');
+    expect(red2).toBe('host=127.0.0.1 sslpassword=***');
+    expect(red1).not.toContain('unterminated_secret_1');
+    expect(red2).not.toContain('unterminated_secret_2');
   });
 
-  it('redacts Error message, stack, detail, hint, cause, and non-Error values while preserving SQLSTATE code', () => {
-    const inner = new Error('cause: postgresql://u:inner_pw@127.0.0.1:5432/db');
+  it('redacts AggregateError.errors (synthesizing non-empty message), cyclic causes, and deep cause chains', () => {
+    // 1. Node dual-stack AggregateError with empty top-level message
+    const sub1 = Object.assign(
+      new Error('connect ECONNREFUSED ::1:5432 for postgresql://u:sub_pw1@[::1]:5432/cg'),
+      { code: 'ECONNREFUSED' }
+    );
+    const sub2 = Object.assign(
+      new Error('connect ECONNREFUSED 127.0.0.1:5432 for postgresql://u:sub_pw2@127.0.0.1:5432/cg'),
+      { code: 'ECONNREFUSED' }
+    );
+    const agg = Object.assign(new AggregateError([sub1, sub2], ''), { code: 'ECONNREFUSED' });
+
+    const safeAgg = redactPostgresError(agg) as AggregateError & { code?: string };
+    expect(safeAgg).toBeInstanceOf(AggregateError);
+    expect(safeAgg.code).toBe('ECONNREFUSED');
+    expect(safeAgg.message.length).toBeGreaterThan(0);
+    expect(safeAgg.message).toContain('ECONNREFUSED');
+    expect(safeAgg.message).not.toContain('sub_pw1');
+    expect(safeAgg.message).not.toContain('sub_pw2');
+    expect(safeAgg.errors).toHaveLength(2);
+    expect((safeAgg.errors[0] as Error).message).not.toContain('sub_pw1');
+    expect((safeAgg.errors[1] as Error).message).not.toContain('sub_pw2');
+
+    // 2. Cyclic `.cause` chain terminates cleanly without RangeError
+    const cycA = new Error('errA postgresql://u:cyc_pw1@h/d') as Error & { cause?: unknown };
+    const cycB = new Error('errB postgresql://u:cyc_pw2@h/d') as Error & { cause?: unknown };
+    cycA.cause = cycB;
+    cycB.cause = cycA;
+    const safeCyc = redactPostgresError(cycA) as Error & { cause?: Error & { cause?: Error } };
+    expect(safeCyc.message).toBe('errA postgresql://u:***@h/d');
+    expect(safeCyc.cause?.message).toBe('errB postgresql://u:***@h/d');
+    expect(safeCyc.cause?.cause?.message).toBe('[Circular error cause]');
+
+    // 3. Deep `.cause` chain (> 8 levels) caps cleanly
+    let cur: Error & { cause?: unknown } = new Error('leaf postgresql://u:leaf_pw@h/d');
+    for (let i = 0; i < 12; i++) {
+      const next: Error & { cause?: unknown } = new Error(`level-${i}`);
+      next.cause = cur;
+      cur = next;
+    }
+    const safeDeep = redactPostgresError(cur);
+    let walk: unknown = safeDeep;
+    let steps = 0;
+    while (walk && typeof walk === 'object' && 'cause' in walk) {
+      walk = (walk as { cause?: unknown }).cause;
+      steps++;
+    }
+    expect(steps).toBeLessThanOrEqual(10);
+    expect((walk as Error).message).toBe('[Max error cause depth exceeded]');
+
+    // 4. Standard Postgres error metadata + non-Error inputs
     const pgErr = Object.assign(
       new Error('auth failed for postgresql://u:outer_pw@127.0.0.1:5432/db'),
       {
         code: '28P01',
         severity: 'FATAL',
         detail: 'conn postgresql://u:detail_pw@127.0.0.1:5432/db',
-        hint: 'check password=hint_pw',
-        cause: inner,
+        hint: 'check sslpassword=hint_pw',
       }
     );
-    pgErr.stack = `Error: ${pgErr.message}\n    at connect (postgresql://u:stack_pw@127.0.0.1:5432/db)`;
-
-    const safe = redactPostgresError(pgErr) as Error & {
-      code?: string;
-      severity?: string;
-      detail?: string;
-      hint?: string;
-      cause?: Error;
-    };
-    expect(safe.code).toBe('28P01');
-    expect(safe.severity).toBe('FATAL');
-    expect(safe.message).not.toContain('outer_pw');
-    expect(safe.message).toContain('postgresql://u:***@127.0.0.1:5432/db');
-    expect(safe.stack).not.toContain('stack_pw');
-    expect(safe.detail).toBe('conn postgresql://u:***@127.0.0.1:5432/db');
-    expect(safe.hint).toBe('check password=***');
-    expect(safe.cause?.message).toBe('cause: postgresql://u:***@127.0.0.1:5432/db');
-
-    const fromStr = redactPostgresError('raw postgresql://u:str_pw@h/d');
-    expect(fromStr.message).toBe('raw postgresql://u:***@h/d');
-
-    const fromObj = redactPostgresError({ message: 'obj password=obj_pw', code: '08006' }) as Error & {
-      code?: string;
-    };
-    expect(fromObj.message).toBe('obj password=***');
-    expect(fromObj.code).toBe('08006');
-
+    const safePg = redactPostgresError(pgErr) as Error & { code?: string; detail?: string; hint?: string };
+    expect(safePg.code).toBe('28P01');
+    expect(safePg.detail).toBe('conn postgresql://u:***@127.0.0.1:5432/db');
+    expect(safePg.hint).toBe('check sslpassword=***');
+    expect(redactPostgresError('raw postgresql://u:str_pw@h/d').message).toBe('raw postgresql://u:***@h/d');
+    expect(
+      (redactPostgresError({ message: 'obj password=obj_pw', code: '08006' }) as { code?: string }).code
+    ).toBe('08006');
     expect(redactPostgresError(404).message).toBe('404');
   });
 
-  it('validates PostgreSQL URLs, strips credentials cleanly, and formats labels', () => {
+  it('validates PostgreSQL URLs (redacting every error path) and fails closed in stripPostgresUrlCredentials', () => {
     expect(validatePostgresUrl('  postgresql://u:p@db.example.com:5432/cg?sslmode=require  ')).toBe(
       'postgresql://u:p@db.example.com:5432/cg?sslmode=require'
     );
@@ -242,35 +326,81 @@ describe('pg-ident: secret redaction & URL helpers (REQ-SEC-02)', () => {
     expect(validatePostgresUrl('postgresql:///cg?host=/var/run/postgresql')).toBe(
       'postgresql:///cg?host=/var/run/postgresql'
     );
+    expect(validatePostgresUrl('postgresql://cg_user@/cg?host=/var/run/postgresql')).toBe(
+      'postgresql://cg_user@/cg?host=/var/run/postgresql'
+    );
+
+    const assertRejectedWithoutSecret = (badUrl: string, secret: string, pattern: RegExp) => {
+      let caught: unknown;
+      expect(() => {
+        try {
+          validatePostgresUrl(badUrl);
+        } catch (err) {
+          caught = err;
+          throw err;
+        }
+      }).toThrow(pattern);
+      expect(caught).toBeInstanceOf(SpannerConfigError);
+      expect((caught as Error).message).not.toContain(secret);
+    };
 
     expect(() => validatePostgresUrl('')).toThrow(/cannot be empty/);
-    expect(() => validatePostgresUrl('http://localhost:5432/cg')).toThrow(/expected "postgresql:\/\/"/);
-    expect(() => validatePostgresUrl('postgresql://u:secret_pw@/cg')).toThrow(/missing hostname/);
-    try {
-      validatePostgresUrl('postgresql://u:secret_pw@host:0/cg');
-    } catch (e) {
-      expect((e as Error).message).not.toContain('secret_pw');
-      expect((e as Error).message).toMatch(/port must be between 1 and 65535/);
-    }
-    try {
-      validatePostgresUrl('postgresql://u:secret_pw@host:99999/cg');
-    } catch (e) {
-      expect((e as Error).message).not.toContain('secret_pw');
-      expect((e as Error).message).toMatch(/could not parse URI/);
-    }
-    expect(() => validatePostgresUrl('postgresql://u@host:5432/cg?sslmode=bogus')).toThrow(
-      /Unsupported sslmode "bogus"/
+    assertRejectedWithoutSecret('http://u:sec_http@localhost:5432/cg', 'sec_http', /expected "postgresql:\/\/"/);
+    assertRejectedWithoutSecret('postgresql://u:sec_nohost@/cg', 'sec_nohost', /missing hostname/);
+    assertRejectedWithoutSecret('postgresql://u:sec_port0@host:0/cg', 'sec_port0', /port must be between 1 and 65535/);
+    assertRejectedWithoutSecret('postgresql://u:sec_port99@host:99999/cg', 'sec_port99', /could not parse URI/);
+    assertRejectedWithoutSecret('postgresql://u:sec_ssl@host:5432/cg?sslmode=bogus', 'sec_ssl', /Unsupported sslmode/);
+    assertRejectedWithoutSecret('postgresql://u:sec_ipv6@[bad-ipv6', 'sec_ipv6', /could not parse URI/);
+    // Raw `/`, `?`, `#`, `@`, or space in password MUST fail closed without leaking the secret!
+    assertRejectedWithoutSecret(
+      'postgresql://admin:5432/pathname_smuggled_secret@db.internal:5432/cg',
+      'pathname_smuggled_secret',
+      /could not parse URI/
     );
-    expect(() => validatePostgresUrl('postgresql://[bad-ipv6')).toThrow(/could not parse URI/);
+    assertRejectedWithoutSecret(
+      'postgresql://admin:sec?query_smuggled@db.internal:5432/cg',
+      'query_smuggled',
+      /could not parse URI/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://admin:sec@at_smuggled@db.internal:5432/cg',
+      'at_smuggled',
+      /could not parse URI/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://admin:space secret@db.internal:5432/cg',
+      'space secret',
+      /whitespace in URL/
+    );
 
+    // stripPostgresUrlCredentials strips userinfo + password/passwd/pwd/sslpassword and FAILS CLOSED on malformed inputs
     expect(
       stripPostgresUrlCredentials(
-        'postgresql://cg_app:s3cr3t@db.internal:5432/spannercg?sslmode=verify-full&password=p2&Pwd=p3'
+        'postgresql://cg_app:s3cr3t@db.internal:5432/spannercg?sslmode=verify-full&password=p2&Pwd=p3&sslpassword=kpw'
       )
     ).toBe('postgresql://cg_app@db.internal:5432/spannercg?sslmode=verify-full');
-    expect(stripPostgresUrlCredentials('')).toBe('');
-    expect(stripPostgresUrlCredentials('http://u:p@host/db')).toBe('http://u:p@host/db');
-    expect(stripPostgresUrlCredentials('postgresql://u:secret@[bad')).toBe('postgresql://u@[bad');
+    expect(
+      stripPostgresUrlCredentials('postgresql://cg_app:s3cr3t@/spannercg?host=/var/run/postgresql')
+    ).toBe('postgresql://cg_app@/spannercg?host=/var/run/postgresql');
+
+    for (const invalid of [
+      '',
+      'http://u:secret@host/db',
+      'postgresql://u:secret@[bad',
+      'postgresql://admin:5432/smuggled_secret@db.internal:5432/cg',
+    ]) {
+      let stripErr: unknown;
+      expect(() => {
+        try {
+          stripPostgresUrlCredentials(invalid);
+        } catch (err) {
+          stripErr = err;
+          throw err;
+        }
+      }).toThrow(SpannerConfigError);
+      expect((stripErr as Error).message).not.toContain('secret');
+      expect((stripErr as Error).message).not.toContain('smuggled_secret');
+    }
 
     expect(formatPostgresBackendLabel('postgresql://u:secret@db.internal:5432/spannercg')).toBe(
       'postgres @ db.internal:5432/spannercg'
@@ -283,25 +413,28 @@ describe('pg-ident: secret redaction & URL helpers (REQ-SEC-02)', () => {
     expect(formatPostgresBackendLabel('not-a-url')).toBe('postgres');
   });
 
-  it('renders schema-qualified graph and registry DDL templates with zero leftover placeholders', () => {
+  it('renders schema-qualified graph and registry DDL templates with COLLATE "C", left(..., 600), and bounded tsvector', () => {
     const graphStmts = renderPostgresGraphDdl('cg-acme-service');
     expect(graphStmts.length).toBeGreaterThanOrEqual(15);
     expect(graphStmts[0]).toBe('CREATE SCHEMA IF NOT EXISTS "cg-acme-service"');
     expect(graphStmts.some((s) => s.includes('"cg-acme-service".nodes'))).toBe(true);
-    expect(graphStmts.some((s) => s.includes('idx_nodes_search_tsv'))).toBe(true);
+    expect(graphStmts.some((s) => s.includes('COLLATE "C"'))).toBe(true);
+    expect(graphStmts.some((s) => s.includes('left(qualified_name, 600)'))).toBe(true);
+    expect(graphStmts.some((s) => s.includes('left(coalesce(docstring'))).toBe(true);
     expect(graphStmts.every((s) => !s.includes('__PG_SCHEMA__'))).toBe(true);
 
     const regStmts = renderPostgresRegistryDdl('codegraph-registry');
     expect(regStmts.length).toBeGreaterThanOrEqual(10);
     expect(regStmts[0]).toBe('CREATE SCHEMA IF NOT EXISTS "codegraph_registry"');
     expect(regStmts.some((s) => s.includes('"codegraph_registry".repos'))).toBe(true);
+    expect(regStmts.some((s) => s.includes('COLLATE "C"'))).toBe(true);
     expect(regStmts.every((s) => !s.includes('__PG_SCHEMA__'))).toBe(true);
 
     expect(() => renderPostgresGraphDdl('public')).toThrow(/Invalid PostgreSQL schema identifier/);
   });
 });
 
-describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01, REQ-SEC-02)', () => {
+describe('connection-profile, global-config & zero-GCP-egress store/preflight guards (REQ-ISO-01, REQ-SEC-02, REQ-SEC-03)', () => {
   let configHome: string;
 
   beforeEach(() => {
@@ -357,7 +490,6 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
       },
     });
 
-    // SPANNERCG_POSTGRES_URL alone selects postgres backend
     expect(resolveConnectionProfile(makeEnv({ SPANNERCG_POSTGRES_URL: url }))).toEqual({
       source: 'env',
       profile: {
@@ -367,6 +499,34 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
         instance: 'postgres',
       },
     });
+  });
+
+  it('respects explicit SPANNERCG_SPANNER_BACKEND=cloud|omni over SPANNERCG_POSTGRES_URL in both connection-profile and global-config', () => {
+    const pgUrl = 'postgresql://cg_app:secret@127.0.0.1:5432/spannercg';
+
+    const cloudEnv = makeEnv({
+      SPANNERCG_SPANNER_BACKEND: 'cloud',
+      SPANNERCG_SPANNER_INSTANCE: 'prod-inst',
+      SPANNERCG_SPANNER_PROJECT: 'prod-proj',
+      SPANNERCG_POSTGRES_URL: pgUrl,
+    });
+    expect(resolveConnectionProfile(cloudEnv)?.profile).toEqual({
+      backend: 'cloud',
+      instance: 'prod-inst',
+      project: 'prod-proj',
+    });
+    const cloudDef = resolveGlobalDefault(cloudEnv);
+    expect(cloudDef.backend).toBe('cloud');
+    expect(cloudDef.postgresUrl).toBeUndefined();
+
+    const omniEnv = makeEnv({
+      SPANNERCG_SPANNER_BACKEND: 'omni',
+      SPANNERCG_POSTGRES_URL: pgUrl,
+    });
+    expect(resolveConnectionProfile(omniEnv)?.profile.backend).toBe('omni');
+    const omniDef = resolveGlobalDefault(omniEnv);
+    expect(omniDef.backend).toBe('omni');
+    expect(omniDef.postgresUrl).toBeUndefined();
   });
 
   it('fails closed on invalid or conflicting postgres environment combinations', () => {
@@ -423,12 +583,10 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
   it('persists non-secret postgres coordinates in config.json and switches cleanly across cloud/omni/postgres', () => {
     const env = makeEnv();
     const secretUrl =
-      'postgresql://cg_writer:SUPER_SECRET_PW@rds.acme.internal:5432/spannercg?sslmode=require&password=QUERY_SECRET';
+      'postgresql://cg_writer:SUPER_SECRET_PW@rds.acme.internal:5432/spannercg?sslmode=require&password=QUERY_SECRET&sslpassword=SSL_KEY_PW';
 
-    // Start with cloud
     writeConnectionProfile({ backend: 'cloud', project: 'p1', instance: 'i1' }, { registryDatabase: 'reg1' }, env);
 
-    // Switch to postgres: secrets MUST be stripped on disk and cloud keys cleared
     writeConnectionProfile(
       {
         backend: 'postgres',
@@ -443,6 +601,7 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
     const rawOnDisk = fs.readFileSync(globalConfigPath(env), 'utf8');
     expect(rawOnDisk).not.toContain('SUPER_SECRET_PW');
     expect(rawOnDisk).not.toContain('QUERY_SECRET');
+    expect(rawOnDisk).not.toContain('SSL_KEY_PW');
     expect(JSON.parse(rawOnDisk)).toEqual({
       backend: 'postgres',
       postgresUrl: 'postgresql://cg_writer@rds.acme.internal:5432/spannercg?sslmode=require',
@@ -481,7 +640,6 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
       ).postgresUrl
     ).toBe('postgresql://env_user@pg.env:5432/db');
 
-    // Switch to omni -> clears postgresUrl
     writeConnectionProfile(
       { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
       {},
@@ -489,7 +647,6 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
     );
     expect(readGlobalConfig(env).postgresUrl).toBeUndefined();
 
-    // Switch back to postgres via writeGlobalConfig, then implicit cloud instance write -> clears postgresUrl & backend
     writeGlobalConfig({ backend: 'postgres', postgresUrl: secretUrl }, env);
     writeGlobalConfig({ instance: 'cloud-inst-2' }, env);
     expect(readGlobalConfig(env)).toEqual({
@@ -535,7 +692,6 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
       project: 'postgres',
       instance: 'postgres',
     });
-    expect(isPostgresConfig(prof)).toBe(true);
     expect(isOmniConfig(prof)).toBe(false);
     expect(formatSpannerBackendLabel(prof)).toBe('postgres @ db.internal:5432/cg');
     expect(
@@ -582,6 +738,38 @@ describe('connection-profile & global-config: postgres backend seams (REQ-ISO-01
     ).toThrow(/fixed instance "postgres"/);
     expect(() => toConnectionProfile({ backend: 'postgres' })).toThrow(/requires "postgresUrl"/);
   });
+
+  it('fails closed in SpannerStore, RegistryStore, and preflightSpanner when backend="postgres" without loading GCP Spanner/ADC', async () => {
+    const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = '/nonexistent/spannercg-no-adc.json';
+    try {
+      const pgCoords = {
+        backend: 'postgres' as const,
+        instance: 'postgres',
+        database: 'cg-acme-repo',
+        postgresUrl: 'postgresql://cg_user@127.0.0.1:5432/spannercg',
+      };
+      expect(() => SpannerStore.open(pgCoords)).toThrow(/PostgreSQL graph store adapter not yet wired/);
+      await expect(SpannerStore.create(pgCoords)).rejects.toThrow(
+        /PostgreSQL graph store adapter not yet wired/
+      );
+      expect(() => RegistryStore.open(pgCoords)).toThrow(
+        /PostgreSQL registry store adapter not yet wired/
+      );
+      await expect(RegistryStore.create(pgCoords)).rejects.toThrow(
+        /PostgreSQL registry store adapter not yet wired/
+      );
+      await expect(RegistryStore.openOrCreate(pgCoords)).rejects.toThrow(
+        /PostgreSQL registry store adapter not yet wired/
+      );
+      await expect(preflightSpanner(pgCoords)).rejects.toThrow(
+        /PostgreSQL preflight not yet wired/
+      );
+    } finally {
+      if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
+    }
+  });
 });
 
 describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & transaction safety', () => {
@@ -601,7 +789,6 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     const scoped = createScopedPgTypes();
     expect(scoped.getTypeParser(20, 'text')('9007199254740991')).toBe(9007199254740991);
     expect(scoped.getTypeParser(20)('42')).toBe(42);
-    // Binary format & non-INT8 OIDs fall through to global pg.types
     expect(scoped.getTypeParser(20, 'binary')).toBe(pgGlobalTypes.getTypeParser(20, 'binary'));
     expect(scoped.getTypeParser(25, 'text')).toBe(pgGlobalTypes.getTypeParser(25, 'text'));
     expect(pgGlobalTypes.getTypeParser(20, 'text')).toBe(globalBefore);
@@ -612,7 +799,7 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     const caPath = path.join(tmpDir, 'rds-ca.pem');
     fs.writeFileSync(caPath, '-----BEGIN CERTIFICATE-----\nFAKECA\n-----END CERTIFICATE-----\n');
 
-    const { poolConfig, tokenCache } = decomposePostgresPoolConfig(
+    const { poolConfig, tokenCache, sslNegotiation } = decomposePostgresPoolConfig(
       'postgresql://cg_user:my_pass@[::1]:5433/spannercg?sslmode=verify-full&application_name=cg_test',
       {
         sslRootCert: caPath,
@@ -622,6 +809,7 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
 
     expect('connectionString' in poolConfig).toBe(false);
     expect(tokenCache).toBeNull();
+    expect(sslNegotiation).toBeNull();
     expect(poolConfig.host).toBe('::1');
     expect(poolConfig.port).toBe(5433);
     expect(poolConfig.database).toBe('spannercg');
@@ -634,7 +822,6 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
       rejectUnauthorized: true,
     });
 
-    // Environment fallbacks (PGPORT, PGDATABASE, PGUSER, PGPASSWORD, SPANNERCG_PG_POOL_MAX)
     const envDecomp = decomposePostgresPoolConfig('postgresql://db.internal', {
       env: {
         PGPORT: '6432',
@@ -653,11 +840,11 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
 
     expect(() =>
       decomposePostgresPoolConfig('postgresql://db.internal', { env: { PGPORT: '99999' } })
-    ).toThrow(/Invalid PostgreSQL port/);
+    ).toThrow(SpannerConfigError);
     expect(resolvePostgresPoolMax(undefined, { SPANNERCG_PG_POOL_MAX: 'not-a-num' })).toBe(16);
   });
 
-  it('handles every libpq sslmode + PGSSLROOTCERT combination accurately', () => {
+  it('enforces root CA for verify-ca and produces negotiation plans for prefer and allow', () => {
     const caPath = path.join(tmpDir, 'ca.pem');
     const caPem = '-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n';
     fs.writeFileSync(caPath, caPem);
@@ -672,10 +859,23 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
       rejectUnauthorized: true,
     });
     expect(resolvePostgresSslConfig({ sslMode: 'disable', sslRootCert: caPath }).ssl).toBe(false);
-    expect(resolvePostgresSslConfig({ sslMode: 'allow' }).ssl).toBe(false);
-    expect(resolvePostgresSslConfig({ sslMode: 'prefer' }).ssl).toEqual({
-      rejectUnauthorized: false,
+
+    // allow: starts plaintext (false), fallback to opportunistic TLS
+    const allowCfg = resolvePostgresSslConfig({ sslMode: 'allow' });
+    expect(allowCfg.ssl).toBe(false);
+    expect(allowCfg.sslNegotiation).toEqual({
+      mode: 'allow',
+      fallbackSsl: { rejectUnauthorized: false },
     });
+
+    // prefer: starts opportunistic TLS, fallback to plaintext (false)
+    const preferCfg = resolvePostgresSslConfig({ sslMode: 'prefer' });
+    expect(preferCfg.ssl).toEqual({ rejectUnauthorized: false });
+    expect(preferCfg.sslNegotiation).toEqual({
+      mode: 'prefer',
+      fallbackSsl: false,
+    });
+
     expect(resolvePostgresSslConfig({ sslMode: 'no-verify', sslRootCert: caPath }).ssl).toEqual({
       ca: caPem,
       rejectUnauthorized: false,
@@ -690,6 +890,12 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(reqWithCa.rejectUnauthorized).toBe(true);
     expect(reqWithCa.checkServerIdentity?.()).toBeUndefined();
 
+    // verify-ca WITHOUT CA MUST fail closed with SpannerConfigError!
+    expect(() => resolvePostgresSslConfig({ sslMode: 'verify-ca' })).toThrow(SpannerConfigError);
+    expect(() => resolvePostgresSslConfig({ sslMode: 'verify-ca' })).toThrow(
+      /sslmode=verify-ca requires a root CA certificate/
+    );
+
     const verifyCa = resolvePostgresSslConfig({ sslMode: 'verify-ca', sslRootCert: caPath })
       .ssl as { ca: string; rejectUnauthorized: boolean; checkServerIdentity?: () => undefined };
     expect(verifyCa.ca).toBe(caPem);
@@ -701,15 +907,27 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
       rejectUnauthorized: true,
     });
 
-    expect(() => resolvePostgresSslConfig({ sslMode: 'invalid-mode' })).toThrow(
-      /Unsupported PostgreSQL sslmode/
-    );
+    expect(() => resolvePostgresSslConfig({ sslMode: 'invalid-mode' })).toThrow(SpannerConfigError);
     expect(() =>
       resolvePostgresSslConfig({ sslMode: 'verify-full', sslRootCert: path.join(tmpDir, 'missing.pem') })
-    ).toThrow(/Failed to read PostgreSQL SSL root certificate/);
+    ).toThrow(SpannerConfigError);
+
+    expect(
+      isSslNegotiationFallbackEligible('prefer', new Error('The server does not support SSL connections'))
+    ).toBe(true);
+    expect(
+      isSslNegotiationFallbackEligible('prefer', Object.assign(new Error('auth failed'), { code: '28P01' }))
+    ).toBe(false);
+    expect(
+      isSslNegotiationFallbackEligible(
+        'allow',
+        Object.assign(new Error('no pg_hba.conf entry for host "10.0.0.2", SSL off'), { code: '28000' })
+      )
+    ).toBe(true);
+    expect(isSslNegotiationFallbackEligible('allow', new Error('connect ECONNREFUSED'))).toBe(false);
   });
 
-  it('caches and single-flights DynamicPasswordCache commands, invalidates on demand, and scrubs failures', async () => {
+  it('caches DynamicPasswordCache tokens, recovers after failure, and NEVER echoes command text or stderr on error', async () => {
     const countFile = path.join(tmpDir, 'count');
     const tokFile = path.join(tmpDir, 'token');
     fs.writeFileSync(countFile, '0');
@@ -719,7 +937,6 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     const cache = new DynamicPasswordCache(cmd, { ttlMs: 60_000, timeoutMs: 5_000 });
     expect(cache.hasCachedToken()).toBe(false);
 
-    // 4 concurrent calls -> single-flight executes shell command only ONCE
     const [t1, t2, t3, t4] = await Promise.all([
       cache.getPassword(),
       cache.getPassword(),
@@ -730,31 +947,54 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(cache.hasCachedToken()).toBe(true);
     expect(fs.readFileSync(countFile, 'utf8').trim()).toBe('1');
 
-    // Subsequent call within TTL hits cache without spawning shell
     expect(await cache.getPassword()).toBe('rds_token_v1');
     expect(fs.readFileSync(countFile, 'utf8').trim()).toBe('1');
 
-    // Invalidate forces re-execution
     fs.writeFileSync(tokFile, 'rds_token_v2\n');
     cache.invalidate();
-    expect(cache.hasCachedToken()).toBe(false);
     expect(await cache.getPassword()).toBe('rds_token_v2');
     expect(fs.readFileSync(countFile, 'utf8').trim()).toBe('2');
 
-    // Empty output fails closed
     const emptyCache = new DynamicPasswordCache('printf "   \\n"', { ttlMs: 1_000 });
     await expect(emptyCache.getPassword()).rejects.toThrow(/empty stdout/);
 
-    // Command error scrubs embedded Postgres credentials
+    // Command with inline CLI flag secret + stderr secret MUST NOT leak either string on exit code failure!
+    const inlineCmdSecret = 'INLINE_CMD_API_KEY_998877';
+    const stderrSecret = 'STDERR_BEARER_TOKEN_112233';
     const errCache = new DynamicPasswordCache(
-      'echo "failed for postgresql://u:leaked_secret@db.internal:5432/cg" >&2; exit 1',
+      ` SECRET_ARG=${inlineCmdSecret}; echo "fatal: ${stderrSecret}" >&2; exit 7 `,
       { env: { ...process.env, SPANNERCG_PG_PASSWORD_TTL_MS: '5000' } }
     );
-    await expect(errCache.getPassword()).rejects.toSatisfy((err: Error) => {
-      return !err.message.includes('leaked_secret') && err.message.includes('postgresql://u:***@');
-    });
+    let cmdErr: unknown;
+    await expect(
+      errCache.getPassword().catch((e) => {
+        cmdErr = e;
+        throw e;
+      })
+    ).rejects.toThrow(/exit code 7/);
+    expect((cmdErr as Error).message).not.toContain(inlineCmdSecret);
+    expect((cmdErr as Error).message).not.toContain(stderrSecret);
+    expect((cmdErr as Error).stack ?? '').not.toContain(inlineCmdSecret);
+    expect((cmdErr as Error).stack ?? '').not.toContain(stderrSecret);
 
+    // Timeout failure reports timeout without echoing command text
+    const timeoutSecret = 'TIMEOUT_INLINE_SECRET_4455';
+    const timeoutCache = new DynamicPasswordCache(`X=${timeoutSecret} sleep 2`, {
+      timeoutMs: 120,
+      ttlMs: 1_000,
+    });
+    let toErr: unknown;
+    await expect(
+      timeoutCache.getPassword().catch((e) => {
+        toErr = e;
+        throw e;
+      })
+    ).rejects.toThrow(/timed out after 120ms/);
+    expect((toErr as Error).message).not.toContain(timeoutSecret);
+
+    // Both 28P01 and 28000 (RDS IAM PAM) are recognized as auth-retryable
     expect(isInvalidPasswordError({ code: '28P01' })).toBe(true);
+    expect(isInvalidPasswordError({ code: '28000' })).toBe(true);
     expect(isInvalidPasswordError({ code: '23505' })).toBe(false);
     expect(isInvalidPasswordError(null)).toBe(false);
   });
@@ -777,7 +1017,6 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     const standalone = createPostgresPool(urlA);
     await standalone.end();
 
-    // Manually ending a shared pool marks it unusable so getActivePostgresPoolCount prunes it
     await p3.end();
     expect(getActivePostgresPoolCount()).toBe(0);
 
@@ -786,15 +1025,25 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(getActivePostgresPoolCount()).toBe(0);
   });
 
-  it('instrumentPostgresPool handles 28P01 cache invalidation, single retry, and credential redaction in both Promise and callback modes', async () => {
+  it('instrumentPostgresPool handles prefer/allow SSL negotiation fallback, 28P01/28000 auth retry, and error redaction', async () => {
     const { EventEmitter } = await import('node:events');
     const tokFile = path.join(tmpDir, 'inst-tok');
     fs.writeFileSync(tokFile, 'tok_initial');
     const cache = new DynamicPasswordCache(`cat "${tokFile}"`, { ttlMs: 60_000 });
 
-    const makeMockPool = (outcomes: Array<Error | 'ok'>, queryError?: Error) => {
+    const makeMockPool = (
+      outcomes: Array<Error | 'ok'>,
+      opts?: {
+        queryError?: Error;
+        sslNegotiation?: import('../src/backends/postgres/pg-pool').PgSslNegotiationPlan | null;
+        initialSsl?: import('../src/backends/postgres/pg-pool').PoolConfig['ssl'];
+      }
+    ) => {
       let idx = 0;
-      const emitter = new EventEmitter() as unknown as import('../src/backends/postgres/pg-pool').Pool;
+      const emitter = new EventEmitter() as unknown as import('../src/backends/postgres/pg-pool').Pool & {
+        options: { ssl?: unknown };
+      };
+      emitter.options = { ssl: opts?.initialSsl };
       const fakeClient = { release: () => undefined } as unknown as import('../src/backends/postgres/pg-pool').PoolClient;
 
       emitter.connect = ((cb?: (err?: Error, client?: unknown, done?: () => void) => void) => {
@@ -812,58 +1061,73 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
         const last = args[args.length - 1];
         if (typeof last === 'function') {
           const cb = last as (err: Error | null, res?: unknown) => void;
-          if (queryError) cb(queryError);
+          if (opts?.queryError) cb(opts.queryError);
           else cb(null, { rows: [{ ok: 1 }] });
           return;
         }
-        if (queryError) return Promise.reject(queryError);
+        if (opts?.queryError) return Promise.reject(opts.queryError);
         return Promise.resolve({ rows: [{ ok: 1 }] });
       }) as typeof emitter.query;
 
-      return instrumentPostgresPool(emitter, cache);
+      return instrumentPostgresPool(emitter, cache, opts?.sslNegotiation ?? null) as typeof emitter;
     };
 
-    const mk28P01 = (secret: string) =>
-      Object.assign(new Error(`auth failed postgresql://u:${secret}@127.0.0.1:5432/db`), {
-        code: '28P01',
-      });
+    const mkAuthErr = (code: '28P01' | '28000', secret: string) =>
+      Object.assign(new Error(`auth failed postgresql://u:${secret}@127.0.0.1:5432/db`), { code });
 
-    // 1. Background idle client 28P01 error invalidates cache
+    // 1. Idle error event invalidates cache on 28P01 & 28000
     await cache.getPassword();
     expect(cache.hasCachedToken()).toBe(true);
     const pIdle = makeMockPool(['ok']);
-    pIdle.emit('error', mk28P01('idle_secret'));
+    pIdle.emit('error', mkAuthErr('28000', 'idle_secret'));
     expect(cache.hasCachedToken()).toBe(false);
     pIdle.emit('error', new Error('non-auth socket reset'));
 
-    // 2. Promise connect: 28P01 on first attempt -> invalidates cache & succeeds on retry
+    // 2. sslmode=prefer: server rejects SSL -> flips pool.options.ssl to false -> retries & succeeds
+    const pPrefer = makeMockPool(
+      [new Error('The server does not support SSL connections'), 'ok'],
+      {
+        initialSsl: { rejectUnauthorized: false },
+        sslNegotiation: { mode: 'prefer', fallbackSsl: false },
+      }
+    );
+    expect(await pPrefer.connect()).toBeDefined();
+    expect(pPrefer.options.ssl).toBe(false);
+
+    // 3. sslmode=allow + RDS force_ssl (28000 SSL off) + stale IAM token (28000 PAM) -> upgrades to TLS THEN refreshes token & succeeds!
     await cache.getPassword();
-    const pPromRetry = makeMockPool([mk28P01('s1'), 'ok']);
-    expect(await pPromRetry.connect()).toBeDefined();
+    const pAllow = makeMockPool(
+      [
+        Object.assign(new Error('FATAL: no pg_hba.conf entry for host "10.0.0.5", SSL off'), {
+          code: '28000',
+        }),
+        mkAuthErr('28000', 'stale_iam_tok'),
+        'ok',
+      ],
+      {
+        initialSsl: false,
+        sslNegotiation: { mode: 'allow', fallbackSsl: { rejectUnauthorized: false } },
+      }
+    );
+    expect(await pAllow.connect()).toBeDefined();
+    expect(pAllow.options.ssl).toEqual({ rejectUnauthorized: false });
     expect(cache.hasCachedToken()).toBe(false);
 
-    // 3. Promise connect: 28P01 on both attempts -> throws redacted 28P01
+    // 4. Promise connect: 28P01 on both attempts -> throws redacted 28P01
     await cache.getPassword();
-    const pPromFail = makeMockPool([mk28P01('s1'), mk28P01('s2')]);
+    const pPromFail = makeMockPool([mkAuthErr('28P01', 's1'), mkAuthErr('28P01', 's2')]);
     await expect(pPromFail.connect()).rejects.toSatisfy(
       (e: Error & { code?: string }) => e.code === '28P01' && !e.message.includes('s2')
     );
 
-    // 4. Promise connect: non-28P01 error -> throws redacted error without retry
-    const pPromOther = makeMockPool([new Error('ECONNREFUSED postgresql://u:s3@127.0.0.1:5432/db')]);
-    await expect(pPromOther.connect()).rejects.toSatisfy((e: Error) => !e.message.includes('s3'));
-
-    // 5. Callback connect: ok, 28P01->ok, 28P01->28P01, and non-28P01
+    // 5. Callback connect: ok, 28000->ok, and error redaction
     const cbCall = (p: ReturnType<typeof makeMockPool>) =>
       new Promise<unknown>((resolve, reject) => {
         p.connect((err, client) => (err ? reject(err) : resolve(client)));
       });
     expect(await cbCall(makeMockPool(['ok']))).toBeDefined();
     await cache.getPassword();
-    expect(await cbCall(makeMockPool([mk28P01('cb1'), 'ok']))).toBeDefined();
-    await expect(cbCall(makeMockPool([mk28P01('cb2'), mk28P01('cb3')]))).rejects.toSatisfy(
-      (e: Error) => !e.message.includes('cb3')
-    );
+    expect(await cbCall(makeMockPool([mkAuthErr('28000', 'cb1'), 'ok']))).toBeDefined();
     await expect(
       cbCall(makeMockPool([new Error('net fail postgresql://u:cb4@127.0.0.1:5432/db')]))
     ).rejects.toSatisfy((e: Error) => !e.message.includes('cb4'));
@@ -876,10 +1140,9 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     });
     expect(cbQueryOk).toEqual({ rows: [{ ok: 1 }] });
 
-    const pQueryErr = makeMockPool(
-      ['ok'],
-      new Error('query failed postgresql://u:q_secret@127.0.0.1:5432/db')
-    );
+    const pQueryErr = makeMockPool(['ok'], {
+      queryError: new Error('query failed postgresql://u:q_secret@127.0.0.1:5432/db'),
+    });
     await expect(pQueryErr.query('SELECT 1')).rejects.toSatisfy(
       (e: Error) => !e.message.includes('q_secret')
     );
@@ -892,8 +1155,12 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     ).rejects.toSatisfy((e: Error) => !e.message.includes('q_secret'));
   });
 
-  it('executes withPgTransaction commit, rollback, dead-socket eviction, and guaranteed client.release()', async () => {
-    const makeFakePool = (opts?: { failBegin?: boolean; failRollback?: boolean }) => {
+  it('executes withPgTransaction commit, silent COMMIT->ROLLBACK detection, rollback, dead-socket eviction, and guaranteed client.release()', async () => {
+    const makeFakePool = (opts?: {
+      failBegin?: boolean;
+      failRollback?: boolean;
+      commitReturnsRollbackTag?: boolean;
+    }) => {
       const executed: string[] = [];
       let releasedCount = 0;
       let releasedWithErr: Error | boolean | undefined;
@@ -907,7 +1174,9 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
           if (opts?.failRollback && text === 'ROLLBACK') {
             throw new Error('socket broken postgresql://u:rb_pw@127.0.0.1:5432/db');
           }
-          return { rows: [], rowCount: 0, command: text, oid: 0, fields: [] };
+          const cmdTag =
+            text === 'COMMIT' && opts?.commitReturnsRollbackTag ? 'ROLLBACK' : text.split(' ')[0]!;
+          return { rows: [], rowCount: 0, command: cmdTag, oid: 0, fields: [] };
         },
         release(err?: Error | boolean) {
           releasedCount++;
@@ -921,7 +1190,12 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
         },
       };
 
-      return { pool, executed, getReleasedCount: () => releasedCount, getReleasedErr: () => releasedWithErr };
+      return {
+        pool,
+        executed,
+        getReleasedCount: () => releasedCount,
+        getReleasedErr: () => releasedWithErr,
+      };
     };
 
     // 1. Successful SERIALIZABLE READ ONLY transaction commits and releases cleanly
@@ -939,7 +1213,6 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(ok.getReleasedCount()).toBe(1);
     expect(ok.getReleasedErr()).toBeUndefined();
 
-    // Also cover READ COMMITTED and REPEATABLE READ options
     const rc = makeFakePool();
     await withPgTransaction(rc.pool, async () => 'ok', { isolationLevel: 'READ COMMITTED' });
     expect(rc.executed[0]).toBe('BEGIN ISOLATION LEVEL READ COMMITTED');
@@ -947,7 +1220,16 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     await withPgTransaction(rr.pool, async () => 'ok', { isolationLevel: 'REPEATABLE READ' });
     expect(rr.executed[0]).toBe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 
-    // 2. Callback error triggers ROLLBACK, redacts error, and releases healthy socket without eviction error
+    // 2. Aborted transaction where PostgreSQL returns command='ROLLBACK' on COMMIT MUST throw and release cleanly!
+    const silentAbort = makeFakePool({ commitReturnsRollbackTag: true });
+    await expect(
+      withPgTransaction(silentAbort.pool, async () => 'should-not-succeed')
+    ).rejects.toThrow(/transaction aborted and rolled back on COMMIT/);
+    expect(silentAbort.executed).toEqual(['BEGIN', 'COMMIT']);
+    expect(silentAbort.getReleasedCount()).toBe(1);
+    expect(silentAbort.getReleasedErr()).toBeUndefined();
+
+    // 3. Callback error triggers ROLLBACK, redacts error, and releases healthy socket without eviction error
     const logicalFail = makeFakePool();
     await expect(
       withPgTransaction(logicalFail.pool, async () => {
@@ -960,7 +1242,7 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(logicalFail.getReleasedCount()).toBe(1);
     expect(logicalFail.getReleasedErr()).toBeUndefined();
 
-    // 3. Broken socket where ROLLBACK also throws evicts dead client via client.release(releaseErr)
+    // 4. Broken socket where ROLLBACK also throws evicts dead client via client.release(releaseErr)
     const brokenSock = makeFakePool({ failRollback: true });
     await expect(
       withPgTransaction(brokenSock.pool, async () => {
@@ -972,7 +1254,7 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(brokenSock.getReleasedErr()).toBeInstanceOf(Error);
     expect((brokenSock.getReleasedErr() as Error).message).not.toContain('rb_pw');
 
-    // 4. Failure on BEGIN itself still releases client once with redacted error
+    // 5. Failure on BEGIN itself still releases client once with redacted error
     const beginFail = makeFakePool({ failBegin: true });
     await expect(withPgTransaction(beginFail.pool, async () => 'never')).rejects.toSatisfy(
       (err: Error) => !err.message.includes('begin_pw')

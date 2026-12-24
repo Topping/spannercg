@@ -90,6 +90,8 @@ export interface PgTestEnvironment {
   /** Read-only engineer URL mirroring an AWS RDS reader role. */
   readonly readerUrl: string;
   readonly readerUser: string;
+  /** True when least-privilege `appUrl` & `readerUrl` roles were provisioned (always true in `ephemeral` mode). */
+  readonly canManageRoles: boolean;
   /** Grant `USAGE` + `SELECT` on a newly created repo/registry schema to `readerUser`. */
   grantReaderSchemaAccess(schemaName: string): Promise<void>;
   /** Rotate `appUser`'s password live on the server to test dynamic IAM token callbacks. */
@@ -191,7 +193,8 @@ export function createScopedPgPool(
 
 async function provisionLeastPrivilegeRoles(
   adminUrl: string,
-  baseUrl: URL
+  baseUrl: URL,
+  opts: { requireRoles?: boolean } = {}
 ): Promise<{
   appUser: string;
   appPassword: string;
@@ -236,7 +239,10 @@ async function provisionLeastPrivilegeRoles(
         readerUrl: mkUrl(readerUser, readerPassword),
         canManageRoles: true,
       };
-    } catch {
+    } catch (err) {
+      if (opts.requireRoles) {
+        throw err;
+      }
       // Pre-restricted role or PgBouncer endpoint without CREATEROLE privilege:
       // use the supplied URL directly.
       return {
@@ -275,6 +281,7 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
       },
       readerUrl: roles.readerUrl,
       readerUser: roles.readerUser,
+      canManageRoles: roles.canManageRoles,
       async grantReaderSchemaAccess(schemaName: string): Promise<void> {
         if (!roles.canManageRoles) return;
         const qSchema = quoteTestSchema(schemaName);
@@ -407,7 +414,7 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
   }
 
   const parsedAdmin = new URL(adminUrl);
-  const roles = await provisionLeastPrivilegeRoles(adminUrl, parsedAdmin);
+  const roles = await provisionLeastPrivilegeRoles(adminUrl, parsedAdmin, { requireRoles: true });
   let currentAppPass = roles.appPassword;
 
   return {
@@ -423,6 +430,7 @@ async function bootPgEnvironment(): Promise<PgTestEnvironment> {
     },
     readerUrl: roles.readerUrl,
     readerUser: roles.readerUser,
+    canManageRoles: roles.canManageRoles,
     async grantReaderSchemaAccess(schemaName: string): Promise<void> {
       const qSchema = quoteTestSchema(schemaName);
       const pool = createScopedPgPool(adminUrl, { max: 1 });

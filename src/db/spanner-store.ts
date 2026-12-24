@@ -138,6 +138,7 @@ export interface SpannerStoreOptions {
   /** Local Spanner Omni endpoint (`host:port` on loopback, e.g. `localhost:15000`).
    *  Connects PLAINTEXT with no credentials — local loopback only. */
   endpoint?: string;
+  postgresUrl?: string;
 }
 
 /**
@@ -421,6 +422,7 @@ export class SpannerStore implements GraphStore {
 
   /** Open a store on an EXISTING project database. */
   static open(opts: SpannerStoreOptions): SpannerStore {
+    if (opts.backend === 'postgres') throw new Error('PostgreSQL graph store adapter not yet wired (Phase 1B).');
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });
@@ -434,6 +436,7 @@ export class SpannerStore implements GraphStore {
    * minutes); `spannercg init --backend spanner` owns the UX for that.
    */
   static async create(opts: SpannerStoreOptions): Promise<SpannerStore> {
+    if (opts.backend === 'postgres') throw new Error('PostgreSQL graph store adapter not yet wired (Phase 1B).');
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });

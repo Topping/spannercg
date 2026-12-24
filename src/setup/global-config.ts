@@ -170,18 +170,18 @@ export function resolveGlobalDefault(env: NodeJS.ProcessEnv = process.env): Glob
   const envPgUrl = env.SPANNERCG_POSTGRES_URL?.trim() ? stripPostgresUrlCredentials(env.SPANNERCG_POSTGRES_URL) : undefined;
   const hasEnvCloud = Boolean(env.SPANNERCG_SPANNER_INSTANCE || env.SPANNERCG_SPANNER_PROJECT);
   const backend: SpannerBackendKind | undefined =
-    envBackend === 'postgres' || envPgUrl ? 'postgres' :
-    envBackend === 'cloud' || envBackend === 'omni'
+    envBackend === 'cloud' || envBackend === 'omni' || envBackend === 'postgres'
       ? envBackend
-      : hasEnvCloud
+      : envPgUrl ? 'postgres' : hasEnvCloud
         ? 'cloud'
         : file.backend;
+  const pgUrl = backend === 'postgres' ? (envPgUrl ?? file.postgresUrl) : undefined;
   return {
     backend,
     project: env.SPANNERCG_SPANNER_PROJECT ?? file.project,
     instance: env.SPANNERCG_SPANNER_INSTANCE ?? file.instance,
     registryDatabase: env.SPANNERCG_REGISTRY_DATABASE ?? file.registryDatabase,
     endpoint: env.SPANNERCG_SPANNER_ENDPOINT ?? file.endpoint,
-    ...((envPgUrl ?? file.postgresUrl) !== undefined ? { postgresUrl: envPgUrl ?? file.postgresUrl } : {}),
+    ...(pgUrl !== undefined ? { postgresUrl: pgUrl } : {}),
   };
 }

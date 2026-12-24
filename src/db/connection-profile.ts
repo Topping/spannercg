@@ -15,7 +15,8 @@
 
 import * as fs from 'fs';
 import { globalConfigPath } from '../setup/global-config';
-import { formatPostgresBackendLabel, resolvePostgresEnvProfile, resolvePostgresFileProfile, toPostgresConnectionProfile, type PostgresConnectionProfile } from '../backends/postgres/pg-ident';
+import { SpannerConfigError, formatPostgresBackendLabel, resolvePostgresEnvProfile, resolvePostgresFileProfile, toPostgresConnectionProfile, type PostgresConnectionProfile } from '../backends/postgres/pg-ident';
+export { SpannerConfigError };
 
 export type SpannerBackendKind = 'cloud' | 'omni' | 'postgres';
 
@@ -37,13 +38,6 @@ export interface ResolvedConnectionProfile {
   readonly profile: SpannerConnectionProfile;
   readonly source: 'env' | 'file';
   readonly registryDatabase?: string;
-}
-
-export class SpannerConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SpannerConfigError';
-  }
 }
 
 export const DEFAULT_OMNI_PORT = 15000;
@@ -483,8 +477,6 @@ export function fromConnectionProfile(
 export function isOmniConfig(cfg: SpannerCoordsLike | null | undefined): boolean {
   return Boolean(cfg && cfg.backend === 'omni');
 }
-
-export function isPostgresConfig(cfg: SpannerCoordsLike | null | undefined): boolean { return Boolean(cfg && cfg.backend === 'postgres'); }
 
 /**
  * Format a human-readable backend label:

@@ -7,19 +7,35 @@
  * socket drivers.
  */
 
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
+export class SpannerConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SpannerConfigError';
+  }
+}
 
 export const DEFAULT_PG_REGISTRY_SCHEMA = 'codegraph_registry';
 
 /**
- * Strict allowlist for SpannerCG-managed PostgreSQL schema names:
+ * Disjoint allowlists for SpannerCG-managed PostgreSQL schemas:
  *  - Per-repo graph schemas: `cg-<slug>` (`1..60` lowercase alphanumeric / hyphen chars)
- *  - Shared registry schema: `codegraph_registry` (or `codegraph-registry`)
- * Explicitly excludes `public`, `pg_catalog`, `pg_*`, and `information_schema`
- * so `DROP SCHEMA ... CASCADE` can never target system or non-SpannerCG schemas.
+ *  - Shared registry schemas: `codegraph_registry` (or `codegraph-registry`), or
+ *    `codegraph_registry_<slug>` (`1..44` lowercase alphanumeric / underscore chars)
+ *
+ * Keeping graph (`cg-*`) and registry (`codegraph_registry*`) namespaces strictly
+ * disjoint guarantees a custom `--registry-db` can never collide with a repo's
+ * `graph_database` schema (e.g. repo `reg/foo` -> `cg-reg-foo` vs registry
+ * `reg-foo` -> `codegraph_registry_reg_foo`), and excludes `public`, `pg_*`,
+ * and `information_schema`.
  */
-export const PG_SCHEMA_ALLOWLIST_RE = /^(?:cg-[a-z0-9-]{1,60}|codegraph[_-]registry)$/;
+export const PG_GRAPH_SCHEMA_RE = /^cg-[a-z0-9-]{1,60}$/;
+export const PG_REGISTRY_SCHEMA_RE = /^codegraph[_-]registry(?:_[a-z0-9_]{1,44})?$/;
+export const PG_SCHEMA_ALLOWLIST_RE =
+  /^(?:cg-[a-z0-9-]{1,60}|codegraph[_-]registry(?:_[a-z0-9_]{1,44})?)$/;
 
 const PG_SAFE_IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PG_RAW_REGISTRY_SLUG_RE = /^[a-z][a-z0-9_-]{0,62}$/;
@@ -70,7 +86,7 @@ type ErrorConstructorLike = new (message: string) => Error;
 export function quotePgSchema(schemaName: string): string {
   if (typeof schemaName !== 'string' || !PG_SCHEMA_ALLOWLIST_RE.test(schemaName)) {
     throw new Error(
-      `Invalid PostgreSQL schema identifier "${String(schemaName)}": expected "codegraph_registry" or "cg-<lowercase-alnum-hyphen>".`
+      `Invalid PostgreSQL schema identifier "${String(schemaName)}": expected "codegraph_registry[_<slug>]" or "cg-<lowercase-alnum-hyphen>".`
     );
   }
   return `"${schemaName}"`;
@@ -95,7 +111,8 @@ export function quotePgIdent(ident: string): string {
 /**
  * Map a logical SpannerCG `registryDatabase` name (`'codegraph-registry'` by
  * default, or a custom `--registry-db` / test slug) to a validated unquoted
- * PostgreSQL schema name accepted by {@link quotePgSchema}.
+ * PostgreSQL registry schema name (`codegraph_registry` or
+ * `codegraph_registry_<slug>`) strictly disjoint from `cg-*` repo schemas.
  */
 export function toPgRegistrySchema(registryDatabase?: string | null): string {
   const trimmed = registryDatabase?.trim();
@@ -116,13 +133,19 @@ export function toPgRegistrySchema(registryDatabase?: string | null): string {
     return DEFAULT_PG_REGISTRY_SCHEMA;
   }
 
-  if (/^cg-[a-z0-9-]{1,60}$/.test(trimmed)) {
+  if (/^codegraph_registry_[a-z0-9_]{1,44}$/.test(trimmed)) {
     return trimmed;
   }
 
-  const folded = trimmed.replace(/_/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
-  const candidate = `cg-reg-${folded}`.slice(0, 63).replace(/-+$/, '');
-  if (!PG_SCHEMA_ALLOWLIST_RE.test(candidate)) {
+  const folded = trimmed.replace(/-/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+  let suffix = folded;
+  if (suffix.length > 44) {
+    const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 8);
+    const prefix = suffix.slice(0, 35).replace(/_+$/g, '');
+    suffix = `${prefix}_${digest}`;
+  }
+  const candidate = `codegraph_registry_${suffix}`;
+  if (!PG_REGISTRY_SCHEMA_RE.test(candidate)) {
     throw new Error(`Invalid PostgreSQL registry schema slug "${trimmed}".`);
   }
   return candidate;
@@ -169,36 +192,90 @@ export function clampIndexedString(s: string, maxBytes = 2000): string {
   return out;
 }
 
+const HOST_AFTER_AT_RE =
+  /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+|(?=[/?#]))(?::\d*)?(?:[/?#]|$)/;
+
+function redactPgUriRest(scheme: string, rest: string): string {
+  if (!rest.includes('@')) return `${scheme}${rest}`;
+
+  const atIndices: number[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (rest.charCodeAt(i) === 64 /* '@' */) {
+      atIndices.push(i);
+    }
+  }
+
+  const validCandidates = atIndices.filter((idx) => {
+    const after = rest.slice(idx + 1);
+    return !/\s/.test(after) && HOST_AFTER_AT_RE.test(after);
+  });
+
+  let chosenAt: number;
+  if (validCandidates.length === 0) {
+    chosenAt = atIndices[atIndices.length - 1]!;
+  } else if (validCandidates.length === 1) {
+    chosenAt = validCandidates[0]!;
+  } else {
+    const first = validCandidates[0]!;
+    const firstUserinfo = rest.slice(0, first);
+    const last = validCandidates[validCandidates.length - 1]!;
+    const between = rest.slice(first + 1, last);
+    // Preserve `@` inside `?query=me@corp.com` only when `first` already had
+    // clean RFC-3986 userinfo (zero `/`, `?`, `#`) followed by a `?` or `#`.
+    if (!/[/?#\s]/.test(firstUserinfo) && /[?#]/.test(between)) {
+      chosenAt = first;
+    } else {
+      chosenAt = last;
+    }
+  }
+
+  const userinfo = rest.slice(0, chosenAt);
+  const colonIdx = userinfo.indexOf(':');
+  if (colonIdx === -1) {
+    return `${scheme}${rest}`;
+  }
+  const userPart = userinfo.slice(0, colonIdx);
+  return `${scheme}${userPart}:***@${rest.slice(chosenAt + 1)}`;
+}
+
 /**
- * Scrub passwords and secret tokens from PostgreSQL URLs, query parameters,
- * and libpq key-value connection strings embedded anywhere inside `input`.
- *
- * Examples:
- *  - `postgresql://user:secret@host:5432/db` -> `postgresql://user:***@host:5432/db`
- *  - `postgresql://:secret@host/db` -> `postgresql://:***@host/db`
- *  - `postgresql://user@host/db?password=secret` -> `postgresql://user@host/db?password=***`
- *  - `host=db user=app password='my secret'` -> `host=db user=app password=***`
+ * Scrub passwords and secret tokens from PostgreSQL URLs (including malformed
+ * unencoded passwords containing `/`, `?`, `#`, `:`, `@`, or spaces), query
+ * parameters (`password`, `passwd`, `pwd`, `sslpassword`), and libpq key-value
+ * connection strings (including unterminated quotes, in strictly O(N) linear time).
  */
 export function redactPostgresUrl(input: string): string {
   if (!input) return input;
 
-  // 1. Scrub URI userinfo passwords (`postgres[ql]://user:secret@host`)
-  let out = input.replace(
-    /\b(postgres(?:ql)?:\/\/)([^/\s?#]+)@/gi,
-    (full, scheme: string, userinfo: string) => {
-      const colonIdx = userinfo.indexOf(':');
-      if (colonIdx === -1) return full;
-      const userPart = userinfo.slice(0, colonIdx);
-      return `${scheme}${userPart}:***@`;
+  let out = input;
+
+  // 0. Standalone URI input (handles raw spaces + `/`, `?`, `#`, `@` in password across any URI scheme)
+  const standaloneMatch = /^(\s*)([a-z][a-z0-9+.-]*:\/\/)([\s\S]+?)(\s*)$/i.exec(out);
+  if (standaloneMatch) {
+    const [, lead, scheme, body, trail] = standaloneMatch;
+    if (body!.includes('@')) {
+      const lastAt = body!.lastIndexOf('@');
+      if (!/\s/.test(body!.slice(lastAt + 1))) {
+        out = `${lead}${redactPgUriRest(scheme!, body!)}${trail}`;
+      }
     }
+  }
+
+  // 1. Scrub URI tokens embedded in arbitrary logs, prose, or stack traces
+  out = out.replace(
+    /\b([a-z][a-z0-9+.-]*:\/\/)([^\s"'<>`()]+)/gi,
+    (_full, scheme: string, rest: string) => redactPgUriRest(scheme, rest)
   );
 
-  // 2. Scrub URI query parameters (`?password=...`, `&passwd=...`, `&pwd=...`)
-  out = out.replace(/([?&](?:password|passwd|pwd)=)([^&#\s]*)/gi, '$1***');
-
-  // 3. Scrub libpq / DSN key=value tokens (`password='...'`, `password="..."`, `password=...`)
+  // 2. Scrub URI query parameters (`?password=`, `&passwd=`, `&pwd=`, `&sslpassword=`)
   out = out.replace(
-    /(\b(?:password|passwd|pwd)\s*=\s*)(?:'(?:\\.|[^'])*'|"(?:\\.|[^"])*"|[^\s&;'"]+)/gi,
+    /([?&](?:password|passwd|pwd|sslpassword)=)([^&#\s"'<>`()]*)/gi,
+    '$1***'
+  );
+
+  // 3. Linear-time O(N) libpq / DSN key=value scrubber (zero backtracking + unterminated quote redaction)
+  out = out.replace(
+    /(\b(?:password|passwd|pwd|sslpassword)\s*=\s*)(?:'(?:\\[\s\S]|[^'\\])*(?:'|$)|"(?:\\[\s\S]|[^"\\])*(?:"|$)|[^\s&;'"]*)/gi,
     '$1***'
   );
 
@@ -210,6 +287,8 @@ const PRESERVED_PG_ERROR_PROPS = [
   'severity',
   'detail',
   'hint',
+  'where',
+  'internalQuery',
   'constraint',
   'table',
   'schema',
@@ -222,31 +301,69 @@ const PRESERVED_PG_ERROR_PROPS = [
   'port',
 ] as const;
 
-/**
- * Return an `Error` instance with all PostgreSQL credentials/URLs scrubbed from
- * `message`, `stack`, `detail`, `hint`, and nested `cause`, while preserving
- * SQLSTATE `.code` and diagnostic metadata.
- */
-export function redactPostgresError(err: unknown): Error {
+const REDACTED_STRING_ERROR_PROPS = new Set([
+  'detail',
+  'hint',
+  'where',
+  'internalQuery',
+]);
+
+const MAX_ERROR_CAUSE_DEPTH = 8;
+
+function redactPostgresErrorInternal(
+  err: unknown,
+  seen: Set<unknown>,
+  depth: number
+): Error {
+  if (depth > MAX_ERROR_CAUSE_DEPTH) {
+    return new Error('[Max error cause depth exceeded]');
+  }
+  if (err && typeof err === 'object') {
+    if (seen.has(err)) {
+      return new Error('[Circular error cause]');
+    }
+    seen.add(err);
+  }
+
   if (err instanceof Error) {
-    const cleanMsg = redactPostgresUrl(err.message);
-    const wrapped = new Error(cleanMsg);
-    wrapped.name = err.name || 'Error';
+    const rawAggErrors = (err as { errors?: unknown }).errors;
+    const redactedSubErrors = Array.isArray(rawAggErrors)
+      ? rawAggErrors.map((sub) => redactPostgresErrorInternal(sub, seen, depth + 1))
+      : undefined;
+
+    let cleanMsg = redactPostgresUrl(err.message);
+    if (!cleanMsg && redactedSubErrors && redactedSubErrors.length > 0) {
+      const subSummaries = redactedSubErrors.map((sub) => sub.message).filter(Boolean);
+      const errCode = (err as { code?: unknown }).code;
+      const codeSuffix = typeof errCode === 'string' && errCode ? ` (${errCode})` : '';
+      cleanMsg =
+        subSummaries.length > 0
+          ? `${err.name || 'AggregateError'}${codeSuffix}: ${subSummaries.join('; ')}`
+          : `${err.name || 'AggregateError'}${codeSuffix}`;
+    }
+
+    const wrapped: Error =
+      redactedSubErrors !== undefined
+        ? new AggregateError(redactedSubErrors, cleanMsg)
+        : new Error(cleanMsg);
+    wrapped.name = err.name || (redactedSubErrors ? 'AggregateError' : 'Error');
     if (typeof err.stack === 'string') {
       wrapped.stack = redactPostgresUrl(err.stack);
     }
+
     const src = err as unknown as Record<string, unknown>;
     const dst = wrapped as unknown as Record<string, unknown>;
     for (const key of PRESERVED_PG_ERROR_PROPS) {
       const val = src[key];
       if (val !== undefined) {
-        dst[key] = typeof val === 'string' && (key === 'detail' || key === 'hint')
-          ? redactPostgresUrl(val)
-          : val;
+        dst[key] =
+          typeof val === 'string' && REDACTED_STRING_ERROR_PROPS.has(key)
+            ? redactPostgresUrl(val)
+            : val;
       }
     }
     if ('cause' in src && src.cause !== undefined) {
-      dst.cause = redactPostgresError(src.cause);
+      dst.cause = redactPostgresErrorInternal(src.cause, seen, depth + 1);
     }
     return wrapped;
   }
@@ -264,6 +381,15 @@ export function redactPostgresError(err: unknown): Error {
   return wrapped;
 }
 
+/**
+ * Return an `Error` (or `AggregateError`) instance with all PostgreSQL
+ * credentials/URLs scrubbed from `message`, `stack`, `detail`, `hint`,
+ * `AggregateError.errors`, and cyclic/nested `cause` chains.
+ */
+export function redactPostgresError(err: unknown): Error {
+  return redactPostgresErrorInternal(err, new Set<unknown>(), 0);
+}
+
 const DUMMY_UNIX_HOST = '__cg_no_host__';
 
 /**
@@ -271,11 +397,26 @@ const DUMMY_UNIX_HOST = '__cg_no_host__';
  * libpq empty-host Unix socket URIs with userinfo (`postgresql://user@/db?host=/var/run/postgresql`).
  */
 export function parsePostgresWhatwgUrl(trimmed: string): { url: URL; dummyHost: boolean } {
+  const afterScheme = trimmed.replace(/^postgres(?:ql)?:\/\//i, '');
+  // Guard against unencoded `/`, `?`, `#`, or `@` inside userinfo before `@host`,
+  // which WHATWG URL would otherwise misparse into `pathname` (e.g. `user:5432/secret@host/db`).
+  const slashOrQueryIdx = afterScheme.search(/[/?#]/);
+  const firstAtIdx = afterScheme.indexOf('@');
+  if (firstAtIdx !== -1) {
+    if (slashOrQueryIdx !== -1 && slashOrQueryIdx < firstAtIdx) {
+      throw new Error('Unencoded delimiter in PostgreSQL URL userinfo');
+    }
+    const secondAt = afterScheme.indexOf('@', firstAtIdx + 1);
+    if (secondAt !== -1 && (slashOrQueryIdx === -1 || secondAt < slashOrQueryIdx)) {
+      throw new Error('Unencoded @ in PostgreSQL URL authority');
+    }
+  }
+
   try {
     return { url: new URL(trimmed), dummyHost: false };
   } catch {
     const withDummy = trimmed.replace(
-      /^(postgres(?:ql)?:\/\/[^/?#]*?)@(?=[/?#]|$)/i,
+      /^(postgres(?:ql)?:\/\/[^/?#@]*?)@(?=[/?#]|$)/i,
       `$1@${DUMMY_UNIX_HOST}`
     );
     if (withDummy !== trimmed) {
@@ -288,11 +429,11 @@ export function parsePostgresWhatwgUrl(trimmed: string): { url: URL; dummyHost: 
 /**
  * Validate a `postgres://` or `postgresql://` connection URL and return the
  * trimmed URL. Throws `ErrorCtor` with a credential-redacted message on
- * malformed inputs.
+ * every failure path.
  */
 export function validatePostgresUrl(
   raw: string,
-  ErrorCtor: ErrorConstructorLike = Error
+  ErrorCtor: ErrorConstructorLike = SpannerConfigError
 ): string {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new ErrorCtor(
@@ -305,6 +446,11 @@ export function validatePostgresUrl(
       `Invalid PostgreSQL URL "${redactPostgresUrl(trimmed)}": expected "postgresql://" or "postgres://" scheme.`
     );
   }
+  if (/\s/.test(trimmed)) {
+    throw new ErrorCtor(
+      `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": whitespace in URL must be percent-encoded.`
+    );
+  }
 
   let parsed: URL;
   let dummyHost = false;
@@ -312,7 +458,13 @@ export function validatePostgresUrl(
     ({ url: parsed, dummyHost } = parsePostgresWhatwgUrl(trimmed));
   } catch {
     throw new ErrorCtor(
-      `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": could not parse URI.`
+      `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": could not parse URI (percent-encode special characters in credentials).`
+    );
+  }
+
+  if (parsed.pathname.includes('@') || parsed.hostname.includes('@')) {
+    throw new ErrorCtor(
+      `Malformed PostgreSQL URL "${redactPostgresUrl(trimmed)}": unencoded "@" in URI authority or path.`
     );
   }
 
@@ -344,29 +496,44 @@ export function validatePostgresUrl(
 }
 
 /**
- * Strip embedded userinfo passwords and `password`/`passwd`/`pwd` query
- * parameters from a PostgreSQL URL so `~/.config/spannercg/config.json` stores
- * non-secret connection coordinates only (`REQ-SEC-02`).
+ * Strip embedded userinfo passwords and `password`/`passwd`/`pwd`/`sslpassword`
+ * query parameters from a validated PostgreSQL URL so `~/.config/spannercg/config.json`
+ * stores non-secret connection coordinates only (`REQ-SEC-02`).
+ *
+ * Fails closed by throwing a redacted {@link SpannerConfigError} if the URL
+ * cannot be strictly parsed or still contains unexpected credential markers.
  */
 export function stripPostgresUrlCredentials(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return trimmed;
-  try {
-    if (!/^postgres(?:ql)?:\/\//i.test(trimmed)) {
-      return redactPostgresUrl(trimmed);
+  const validated = validatePostgresUrl(raw, SpannerConfigError);
+  const { url: parsed, dummyHost } = parsePostgresWhatwgUrl(validated);
+
+  parsed.password = '';
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (/^(?:password|passwd|pwd|sslpassword)$/i.test(key)) {
+      parsed.searchParams.delete(key);
     }
-    const { url: parsed, dummyHost } = parsePostgresWhatwgUrl(trimmed);
-    parsed.password = '';
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (/^(?:password|passwd|pwd)$/i.test(key)) {
-        parsed.searchParams.delete(key);
-      }
-    }
-    const serialized = parsed.toString();
-    return dummyHost ? serialized.replace(`@${DUMMY_UNIX_HOST}`, '@') : serialized;
-  } catch {
-    return redactPostgresUrl(trimmed).replace(/:\*\*\*@/g, '@');
   }
+
+  const serialized = parsed.toString();
+  const clean = dummyHost ? serialized.replace(`@${DUMMY_UNIX_HOST}`, '@') : serialized;
+
+  // Fail-closed post-condition check: ensure zero residual `user:pass@` or `@` in path/hash.
+  const withoutScheme = clean.replace(/^postgres(?:ql)?:\/\//i, '');
+  const authorityEnd = withoutScheme.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? withoutScheme : withoutScheme.slice(0, authorityEnd);
+  const atPos = authority.indexOf('@');
+  if (
+    parsed.pathname.includes('@') ||
+    parsed.hash.includes('@') ||
+    (parsed.username === '' && atPos !== -1) ||
+    (atPos !== -1 && (authority.indexOf('@', atPos + 1) !== -1 || authority.slice(0, atPos).includes(':')))
+  ) {
+    throw new SpannerConfigError(
+      `Refusing to persist PostgreSQL URL with ambiguous userinfo: "${redactPostgresUrl(raw)}".`
+    );
+  }
+
+  return clean;
 }
 
 /**

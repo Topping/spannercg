@@ -29,11 +29,11 @@ All high-level orchestrators (`src/index.ts`, `src/db/spanner-push*.ts`, `src/db
 
 ```text
 PostgreSQL Database (e.g. "spannercg")
- ├── Schema "codegraph_registry"   (or sanitized custom registryDatabase slug)
+ ├── Schema "codegraph_registry"   (or "codegraph_registry_<slug>" for custom registryDatabase)
  │    ├── repos
- │    ├── registry_files
- │    ├── symbol_defs              (FK -> registry_files ON DELETE CASCADE)
- │    ├── symbol_refs              (FK -> registry_files ON DELETE CASCADE)
+ │    ├── registry_files           (FK -> repos ON DELETE CASCADE)
+ │    ├── symbol_defs              (FK -> repos ON DELETE CASCADE; receipt-last before registry_files)
+ │    ├── symbol_refs              (FK -> repos ON DELETE CASCADE; receipt-last before registry_files)
  │    ├── index_jobs               (FK -> repos ON DELETE CASCADE; 90-day opportunistic GC in claim())
  │    ├── job_planned_files        (FK -> index_jobs ON DELETE CASCADE)
  │    └── job_events               (FK -> index_jobs ON DELETE CASCADE)

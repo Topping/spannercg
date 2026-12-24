@@ -9,12 +9,16 @@
  *      NEVER passes `connectionString` into `new Pool(cfg)` so `pg` cannot
  *      clobber `password` callbacks or `ssl` options.
  *   4. Full `sslmode` (`disable`, `allow`, `prefer`, `no-verify`, `require`,
- *      `verify-ca`, `verify-full`) + `PGSSLROOTCERT` / `sslrootcert` support.
+ *      `verify-ca`, `verify-full`) + `PGSSLROOTCERT` / `sslrootcert` support,
+ *      including strict CA requirement on `verify-ca` and per-pool TLS/plaintext
+ *      fallback negotiation for `prefer` and `allow`.
  *   5. Dynamic IAM token support via `SPANNERCG_POSTGRES_PASSWORD_CMD` with
- *      single-flight execution, configurable TTL cache (default 5 min), and
- *      automatic cache invalidation + transparent single retry on `28P01`.
- *   6. Transaction helper `withPgTransaction` guaranteeing `BEGIN`/`COMMIT`/`ROLLBACK`
- *      and `client.release()` in `finally` with zero leaked clients or session state.
+ *      single-flight execution, zero command/stderr secret leakage on failure,
+ *      configurable TTL cache (default 5 min), and automatic cache invalidation
+ *      + transparent single retry on `28P01` and `28000` (RDS IAM PAM).
+ *   6. Transaction helper `withPgTransaction` guaranteeing `BEGIN`/`COMMIT`/`ROLLBACK`,
+ *      detecting silent `COMMIT -> ROLLBACK` on aborted transactions, and
+ *      calling `client.release()` in `finally` with zero leaked clients.
  */
 
 import { execFile } from 'node:child_process';
@@ -32,6 +36,7 @@ import {
 } from 'pg';
 import {
   ALLOWED_PG_SSL_MODES,
+  SpannerConfigError,
   parsePostgresWhatwgUrl,
   redactPostgresError,
   validatePostgresUrl,
@@ -61,10 +66,16 @@ export interface PostgresPoolOptions {
   readonly passwordProvider?: () => string | Promise<string>;
 }
 
+export interface PgSslNegotiationPlan {
+  readonly mode: 'prefer' | 'allow';
+  readonly fallbackSsl: PoolConfig['ssl'];
+}
+
 export interface DecomposedPostgresPoolConfig {
   readonly poolConfig: PoolConfig;
   readonly cacheKey: string;
   readonly tokenCache: DynamicPasswordCache | null;
+  readonly sslNegotiation: PgSslNegotiationPlan | null;
 }
 
 export interface PgTransactionClient {
@@ -85,14 +96,32 @@ export interface PgTransactionOptions {
 }
 
 /**
- * Check whether an error carries PostgreSQL `SQLSTATE 28P01` (`invalid_password`).
+ * Check whether an error carries PostgreSQL `SQLSTATE 28P01` (`invalid_password`)
+ * or `28000` (`invalid_authorization_specification`, used by AWS RDS IAM PAM).
  */
 export function isInvalidPasswordError(err: unknown): boolean {
-  return Boolean(
-    err &&
-      typeof err === 'object' &&
-      (err as { code?: unknown }).code === '28P01'
-  );
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === '28P01' || code === '28000';
+}
+
+/**
+ * Determine whether a connection failure during initial `sslmode=prefer` or
+ * `sslmode=allow` handshake should fall back to the alternate transport mode.
+ */
+export function isSslNegotiationFallbackEligible(
+  mode: 'prefer' | 'allow',
+  err: unknown
+): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (mode === 'prefer') {
+    if (isInvalidPasswordError(err)) return false;
+    return /does not support SSL|error establishing an SSL connection|SSL is not enabled|unsupported protocol|wrong version number/i.test(
+      msg
+    );
+  }
+  // mode === 'allow': upgrade plaintext -> TLS only when server demands SSL (e.g. rds.force_ssl=1)
+  return /SSL off|SSL.*required|must use SSL|pg_hba\.conf.*SSL|encryption is required/i.test(msg);
 }
 
 /**
@@ -112,10 +141,37 @@ export function createScopedPgTypes(): {
   };
 }
 
+function classifyPasswordCommandFailure(err: unknown, timeoutMs: number): Error {
+  const e = (err && typeof err === 'object' ? err : {}) as {
+    killed?: boolean;
+    code?: number | string;
+    signal?: string | null;
+  };
+  const sig = typeof e.signal === 'string' && e.signal ? e.signal : undefined;
+  if (e.killed || e.code === 'ETIMEDOUT') {
+    return new Error(
+      sig
+        ? `SPANNERCG_POSTGRES_PASSWORD_CMD timed out after ${timeoutMs}ms (signal ${sig}).`
+        : `SPANNERCG_POSTGRES_PASSWORD_CMD timed out after ${timeoutMs}ms.`
+    );
+  }
+  if (typeof e.code === 'number') {
+    return new Error(`SPANNERCG_POSTGRES_PASSWORD_CMD failed with exit code ${e.code}.`);
+  }
+  if (typeof e.code === 'string' && e.code) {
+    return new Error(`SPANNERCG_POSTGRES_PASSWORD_CMD failed (${e.code}).`);
+  }
+  if (sig) {
+    return new Error(`SPANNERCG_POSTGRES_PASSWORD_CMD terminated by signal ${sig}.`);
+  }
+  return new Error('SPANNERCG_POSTGRES_PASSWORD_CMD failed.');
+}
+
 /**
  * Single-flight, TTL-cached dynamic password provider executing a shell command
  * (such as `aws rds generate-db-auth-token ...` configured via
- * `SPANNERCG_POSTGRES_PASSWORD_CMD`).
+ * `SPANNERCG_POSTGRES_PASSWORD_CMD`). Never echoes command arguments, stdout,
+ * or stderr in error messages.
  */
 export class DynamicPasswordCache {
   private cachedToken: string | null = null;
@@ -156,80 +212,87 @@ export class DynamicPasswordCache {
     this.expiresAt = 0;
   }
 
-  async getPassword(): Promise<string> {
+  private async executeCommand(): Promise<string> {
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+    const args =
+      process.platform === 'win32'
+        ? ['/d', '/s', '/c', this.command]
+        : ['-c', this.command];
+    let stdout: string;
+    try {
+      const res = await execFileAsync(shell, args, {
+        timeout: this.timeoutMs,
+        encoding: 'utf8',
+        env: this.env,
+      });
+      stdout = res.stdout;
+    } catch (err) {
+      this.invalidate();
+      throw classifyPasswordCommandFailure(err, this.timeoutMs);
+    }
+
+    const token = stdout.trim();
+    if (!token) {
+      this.invalidate();
+      throw new Error(
+        'SPANNERCG_POSTGRES_PASSWORD_CMD produced empty stdout (expected a password or IAM auth token).'
+      );
+    }
+    if (this.ttlMs > 0) {
+      this.cachedToken = token;
+      this.expiresAt = Date.now() + this.ttlMs;
+    }
+    return token;
+  }
+
+  getPassword(): Promise<string> {
     if (this.cachedToken !== null && this.ttlMs > 0 && Date.now() < this.expiresAt) {
-      return this.cachedToken;
+      return Promise.resolve(this.cachedToken);
     }
     if (this.inFlight) {
       return this.inFlight;
     }
-
-    const run = async (): Promise<string> => {
-      const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
-      const args =
-        process.platform === 'win32'
-          ? ['/d', '/s', '/c', this.command]
-          : ['-c', this.command];
-      try {
-        const { stdout } = await execFileAsync(shell, args, {
-          timeout: this.timeoutMs,
-          encoding: 'utf8',
-          env: this.env,
-        });
-        const token = stdout.trim();
-        if (!token) {
-          throw new Error(
-            'SPANNERCG_POSTGRES_PASSWORD_CMD produced empty stdout (expected a password or IAM auth token).'
-          );
-        }
-        if (this.ttlMs > 0) {
-          this.cachedToken = token;
-          this.expiresAt = Date.now() + this.ttlMs;
-        }
-        return token;
-      } catch (err) {
-        this.invalidate();
-        throw redactPostgresError(err);
-      } finally {
+    const promise = this.executeCommand().finally(() => {
+      if (this.inFlight === promise) {
         this.inFlight = null;
       }
-    };
-
-    this.inFlight = run();
-    return this.inFlight;
+    });
+    this.inFlight = promise;
+    return promise;
   }
 }
 
 /**
- * Resolve `PoolConfig['ssl']` from `sslmode` (`disable`, `allow`, `prefer`,
- * `no-verify`, `require`, `verify-ca`, `verify-full`) and `sslrootcert` /
- * `PGSSLROOTCERT`.
+ * Resolve `PoolConfig['ssl']` and optional `prefer`/`allow` fallback plan from
+ * `sslmode` (`disable`, `allow`, `prefer`, `no-verify`, `require`, `verify-ca`,
+ * `verify-full`) and `sslrootcert` / `PGSSLROOTCERT`.
  */
 export function resolvePostgresSslConfig(opts: {
   sslMode?: string | null;
   sslRootCert?: string | null;
   explicitSsl?: PoolConfig['ssl'];
-}): { ssl: PoolConfig['ssl']; sslFingerprint: string } {
+}): {
+  ssl: PoolConfig['ssl'];
+  sslFingerprint: string;
+  sslNegotiation: PgSslNegotiationPlan | null;
+} {
   if (opts.explicitSsl !== undefined) {
     const fp =
       typeof opts.explicitSsl === 'boolean'
         ? `bool:${String(opts.explicitSsl)}`
         : 'custom:' + createHash('sha256').update(JSON.stringify(opts.explicitSsl)).digest('hex').slice(0, 16);
-    return { ssl: opts.explicitSsl, sslFingerprint: fp };
+    return { ssl: opts.explicitSsl, sslFingerprint: fp, sslNegotiation: null };
   }
 
   const mode = (opts.sslMode ?? '').trim().toLowerCase();
   if (mode && !ALLOWED_PG_SSL_MODES.has(mode)) {
-    throw new Error(
+    throw new SpannerConfigError(
       `Unsupported PostgreSQL sslmode "${mode}": expected one of ${[...ALLOWED_PG_SSL_MODES].join(', ')}.`
     );
   }
 
   if (mode === 'disable') {
-    return { ssl: false, sslFingerprint: 'mode:disable' };
-  }
-  if (mode === 'allow') {
-    return { ssl: false, sslFingerprint: 'mode:allow' };
+    return { ssl: false, sslFingerprint: 'mode:disable', sslNegotiation: null };
   }
 
   const certPath = opts.sslRootCert?.trim() || undefined;
@@ -240,7 +303,7 @@ export function resolvePostgresSslConfig(opts: {
       ca = fs.readFileSync(certPath, 'utf8');
       caHash = createHash('sha256').update(ca).digest('hex').slice(0, 16);
     } catch (err) {
-      throw new Error(
+      throw new SpannerConfigError(
         `Failed to read PostgreSQL SSL root certificate at "${certPath}": ${redactPostgresError(err).message}`
       );
     }
@@ -251,17 +314,39 @@ export function resolvePostgresSslConfig(opts: {
       return {
         ssl: { ca, rejectUnauthorized: true },
         sslFingerprint: `mode:implicit-ca:${caHash}`,
+        sslNegotiation: null,
       };
     }
-    return { ssl: undefined, sslFingerprint: 'mode:none' };
+    return { ssl: undefined, sslFingerprint: 'mode:none', sslNegotiation: null };
   }
 
-  if (mode === 'prefer' || mode === 'no-verify') {
-    const tlsOpts: tls.ConnectionOptions = {
-      ...(ca ? { ca } : {}),
-      rejectUnauthorized: false,
+  const opportunisticTls: tls.ConnectionOptions = {
+    ...(ca ? { ca } : {}),
+    rejectUnauthorized: false,
+  };
+
+  if (mode === 'allow') {
+    return {
+      ssl: false,
+      sslFingerprint: `mode:allow:${caHash}`,
+      sslNegotiation: { mode: 'allow', fallbackSsl: opportunisticTls },
     };
-    return { ssl: tlsOpts, sslFingerprint: `mode:${mode}:${caHash}` };
+  }
+
+  if (mode === 'prefer') {
+    return {
+      ssl: opportunisticTls,
+      sslFingerprint: `mode:prefer:${caHash}`,
+      sslNegotiation: { mode: 'prefer', fallbackSsl: false },
+    };
+  }
+
+  if (mode === 'no-verify') {
+    return {
+      ssl: opportunisticTls,
+      sslFingerprint: `mode:no-verify:${caHash}`,
+      sslNegotiation: null,
+    };
   }
 
   if (mode === 'require') {
@@ -271,21 +356,27 @@ export function resolvePostgresSslConfig(opts: {
         rejectUnauthorized: true,
         checkServerIdentity: () => undefined,
       };
-      return { ssl: tlsOpts, sslFingerprint: `mode:require-ca:${caHash}` };
+      return { ssl: tlsOpts, sslFingerprint: `mode:require-ca:${caHash}`, sslNegotiation: null };
     }
     return {
       ssl: { rejectUnauthorized: false },
       sslFingerprint: 'mode:require-noca',
+      sslNegotiation: null,
     };
   }
 
   if (mode === 'verify-ca') {
+    if (!ca) {
+      throw new SpannerConfigError(
+        'PostgreSQL sslmode=verify-ca requires a root CA certificate via sslrootcert query parameter or PGSSLROOTCERT (or use sslmode=verify-full).'
+      );
+    }
     const tlsOpts: tls.ConnectionOptions = {
-      ...(ca ? { ca } : {}),
+      ca,
       rejectUnauthorized: true,
       checkServerIdentity: () => undefined,
     };
-    return { ssl: tlsOpts, sslFingerprint: `mode:verify-ca:${caHash}` };
+    return { ssl: tlsOpts, sslFingerprint: `mode:verify-ca:${caHash}`, sslNegotiation: null };
   }
 
   // mode === 'verify-full'
@@ -293,7 +384,7 @@ export function resolvePostgresSslConfig(opts: {
     ...(ca ? { ca } : {}),
     rejectUnauthorized: true,
   };
-  return { ssl: tlsOpts, sslFingerprint: `mode:verify-full:${caHash}` };
+  return { ssl: tlsOpts, sslFingerprint: `mode:verify-full:${caHash}`, sslNegotiation: null };
 }
 
 export function resolvePostgresPoolMax(
@@ -338,7 +429,9 @@ export function decomposePostgresPoolConfig(
   const portStr = parsed.port || parsed.searchParams.get('port')?.trim() || env.PGPORT?.trim() || '5432';
   const port = Number(portStr);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid PostgreSQL port "${portStr}": expected an integer between 1 and 65535.`);
+    throw new SpannerConfigError(
+      `Invalid PostgreSQL port "${portStr}": expected an integer between 1 and 65535.`
+    );
   }
 
   const rawPathDb = parsed.pathname.replace(/^\/+/, '');
@@ -365,7 +458,7 @@ export function decomposePostgresPoolConfig(
     env.PGSSLROOTCERT ??
     undefined;
 
-  const { ssl, sslFingerprint } = resolvePostgresSslConfig({
+  const { ssl, sslFingerprint, sslNegotiation } = resolvePostgresSslConfig({
     sslMode,
     sslRootCert,
     explicitSsl: opts.ssl,
@@ -428,15 +521,21 @@ export function decomposePostgresPoolConfig(
   };
 
   const cacheKey = `${host}:${port}/${database}?u=${encodeURIComponent(user)}&a=${authFingerprint}&s=${sslFingerprint}&m=${max}`;
-  return { poolConfig, cacheKey, tokenCache };
+  return { poolConfig, cacheKey, tokenCache, sslNegotiation };
 }
 
-export function instrumentPostgresPool(pool: Pool, tokenCache: DynamicPasswordCache | null): Pool {
+export function instrumentPostgresPool(
+  pool: Pool,
+  tokenCache: DynamicPasswordCache | null,
+  sslNegotiation: PgSslNegotiationPlan | null = null
+): Pool {
   pool.on('error', (err: unknown) => {
     if (isInvalidPasswordError(err)) {
       tokenCache?.invalidate();
     }
   });
+
+  let sslNegotiationDone = sslNegotiation === null;
 
   const origConnect = pool.connect.bind(pool) as {
     (): Promise<PoolClient>;
@@ -449,6 +548,56 @@ export function instrumentPostgresPool(pool: Pool, tokenCache: DynamicPasswordCa
     ): void;
   };
 
+  const attemptRawConnect = (): Promise<{
+    client: PoolClient;
+    done: (release?: unknown) => void;
+  }> =>
+    new Promise((resolve, reject) => {
+      origConnect((err, client, done) => {
+        if (err || !client) {
+          reject(err ?? new Error('PostgreSQL pool returned no client'));
+          return;
+        }
+        resolve({ client, done });
+      });
+    });
+
+  const connectWithNegotiationAndAuthRetry = async (): Promise<{
+    client: PoolClient;
+    done: (release?: unknown) => void;
+  }> => {
+    let retriedAuth = false;
+    for (;;) {
+      try {
+        return await attemptRawConnect();
+      } catch (err) {
+        if (
+          !sslNegotiationDone &&
+          sslNegotiation &&
+          isSslNegotiationFallbackEligible(sslNegotiation.mode, err)
+        ) {
+          sslNegotiationDone = true;
+          const poolWithOpts = pool as unknown as { options?: PoolConfig };
+          if (poolWithOpts.options) {
+            poolWithOpts.options.ssl = sslNegotiation.fallbackSsl;
+          }
+          continue;
+        }
+
+        if (tokenCache && !retriedAuth && isInvalidPasswordError(err)) {
+          retriedAuth = true;
+          tokenCache.invalidate();
+          continue;
+        }
+
+        if (tokenCache && isInvalidPasswordError(err)) {
+          tokenCache.invalidate();
+        }
+        throw redactPostgresError(err);
+      }
+    }
+  };
+
   const wrappedConnect = ((
     cb?: (
       err: Error | undefined,
@@ -457,44 +606,13 @@ export function instrumentPostgresPool(pool: Pool, tokenCache: DynamicPasswordCa
     ) => void
   ): Promise<PoolClient> | void => {
     if (typeof cb === 'function') {
-      origConnect((err, client, done) => {
-        if (!err) {
-          cb(undefined, client, done);
-          return;
-        }
-        if (tokenCache && isInvalidPasswordError(err)) {
-          tokenCache.invalidate();
-          origConnect((err2, client2, done2) => {
-            if (err2) {
-              if (isInvalidPasswordError(err2)) tokenCache.invalidate();
-              cb(redactPostgresError(err2), undefined, done2);
-              return;
-            }
-            cb(undefined, client2, done2);
-          });
-          return;
-        }
-        cb(redactPostgresError(err), undefined, done);
-      });
+      connectWithNegotiationAndAuthRetry().then(
+        ({ client, done }) => cb(undefined, client, done),
+        (err: Error) => cb(err, undefined, () => undefined)
+      );
       return;
     }
-
-    return (async () => {
-      try {
-        return await origConnect();
-      } catch (err) {
-        if (tokenCache && isInvalidPasswordError(err)) {
-          tokenCache.invalidate();
-          try {
-            return await origConnect();
-          } catch (err2) {
-            if (isInvalidPasswordError(err2)) tokenCache.invalidate();
-            throw redactPostgresError(err2);
-          }
-        }
-        throw redactPostgresError(err);
-      }
-    })();
+    return connectWithNegotiationAndAuthRetry().then(({ client }) => client);
   }) as Pool['connect'];
 
   pool.connect = wrappedConnect;
@@ -537,9 +655,9 @@ export function createPostgresPool(
   postgresUrl: string,
   opts: PostgresPoolOptions = {}
 ): Pool {
-  const { poolConfig, tokenCache } = decomposePostgresPoolConfig(postgresUrl, opts);
+  const { poolConfig, tokenCache, sslNegotiation } = decomposePostgresPoolConfig(postgresUrl, opts);
   const pool = new Pool(poolConfig);
-  return instrumentPostgresPool(pool, tokenCache);
+  return instrumentPostgresPool(pool, tokenCache, sslNegotiation);
 }
 
 interface SharedPoolEntry {
@@ -562,13 +680,16 @@ export function getSharedPostgresPool(
   postgresUrl: string,
   opts: PostgresPoolOptions = {}
 ): Pool {
-  const { poolConfig, cacheKey, tokenCache } = decomposePostgresPoolConfig(postgresUrl, opts);
+  const { poolConfig, cacheKey, tokenCache, sslNegotiation } = decomposePostgresPoolConfig(
+    postgresUrl,
+    opts
+  );
   const existing = sharedPools.get(cacheKey);
   if (existing && isPoolUsable(existing.pool)) {
     return existing.pool;
   }
   sharedPools.delete(cacheKey);
-  const pool = instrumentPostgresPool(new Pool(poolConfig), tokenCache);
+  const pool = instrumentPostgresPool(new Pool(poolConfig), tokenCache, sslNegotiation);
   sharedPools.set(cacheKey, { pool, tokenCache });
   return pool;
 }
@@ -654,8 +775,9 @@ function buildBeginCommand(opts?: PgTransactionOptions): string {
 /**
  * Execute `fn(client)` inside an explicit `BEGIN ... COMMIT` transaction block
  * (`REQ-AWS-02` PgBouncer / AWS RDS Proxy transaction-mode safe), guaranteeing
- * `ROLLBACK` on error, dead-socket eviction if `ROLLBACK` fails, credential
- * redaction on all thrown errors, and single `client.release()` in `finally`.
+ * `ROLLBACK` on error, detection of silent `COMMIT -> ROLLBACK` on aborted
+ * transactions, dead-socket eviction if `ROLLBACK` fails, credential redaction
+ * on all thrown errors, and single `client.release()` in `finally`.
  */
 export async function withPgTransaction<T>(
   pool: PgQueryablePool,
@@ -669,7 +791,18 @@ export async function withPgTransaction<T>(
     await client.query(buildBeginCommand(opts));
     began = true;
     const result = await fn(client);
-    await client.query('COMMIT');
+    const commitRes = await client.query('COMMIT');
+    if (
+      commitRes &&
+      typeof commitRes.command === 'string' &&
+      commitRes.command.length > 0 &&
+      commitRes.command.toUpperCase() !== 'COMMIT'
+    ) {
+      began = false;
+      throw new Error(
+        `PostgreSQL transaction aborted and rolled back on COMMIT (server returned "${commitRes.command}").`
+      );
+    }
     return result;
   } catch (err) {
     if (began) {
@@ -678,7 +811,12 @@ export async function withPgTransaction<T>(
       } catch (rbErr) {
         releaseErr = redactPostgresError(rbErr);
       }
-    } else {
+    } else if (
+      !(
+        err instanceof Error &&
+        err.message.startsWith('PostgreSQL transaction aborted and rolled back on COMMIT')
+      )
+    ) {
       releaseErr = redactPostgresError(err);
     }
     throw redactPostgresError(err);
