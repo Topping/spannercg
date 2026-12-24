@@ -143,8 +143,9 @@ CREATE INDEX IF NOT EXISTS idx_nodes_search_tsv
 
 -- Note: When optional built-in `pg_trgm` is available, `PostgresGraphStore`
 -- also creates `idx_nodes_name_trgm ON __PG_SCHEMA__.nodes USING GIN (name_lower gin_trgm_ops)`
--- inside a SAVEPOINT so `name_lower LIKE ... ESCAPE '\'` substring fallback
--- queries run via GIN trigram bitmap scans without failing on non-superuser RDS.
+-- and `idx_nodes_qname_trgm ON __PG_SCHEMA__.nodes USING GIN (lower(qualified_name) gin_trgm_ops)`
+-- inside a SAVEPOINT so `name_lower LIKE ... ESCAPE '\' OR lower(qualified_name) LIKE ... ESCAPE '\'`
+-- substring fallback queries run via GIN trigram bitmap scans without failing on non-superuser RDS.
 
 CREATE INDEX IF NOT EXISTS idx_edges_target_kind
   ON __PG_SCHEMA__.edges (target, kind);

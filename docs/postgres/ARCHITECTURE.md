@@ -59,7 +59,7 @@ PostgreSQL Database (e.g. "spannercg")
 
 1. **Full-Text Search:**
    - **Default Serving Path:** `SearchShim` (`src/db/search-shim.ts`) streams `nodes` once into local `node:sqlite` FTS5 — **100% unchanged and byte-identical BM25 ranking to local SQLite**.
-   - **Server-Side Fallback (`SPANNERCG_NO_SEARCH_SHIM=1`):** Generated `tsvector` column + `GIN` index (`ts_rank_cd`) for token search, plus `ILIKE` accelerated by optional `pg_trgm` `gin_trgm_ops` when the extension is available.
+   - **Server-Side Fallback (`SPANNERCG_NO_SEARCH_SHIM=1`):** Generated `tsvector` column + `GIN` index (`ts_rank_cd`) for token/prefix search, plus lowercased `name_lower LIKE ... ESCAPE '\'` and `lower(qualified_name) LIKE ... ESCAPE '\'` substring fallback accelerated by optional `pg_trgm` `gin_trgm_ops` GIN indexes (`idx_nodes_name_trgm` and `idx_nodes_qname_trgm`) when the extension is available.
 2. **2-Hop Graph Neighborhood (`gqlNeighborhoodIdsMulti`):**
    - Implemented as a single index-only-scan `WITH seeds AS (...), hop1 AS (...), hop2 AS (...)` SQL `UNION` over `edges` PK `(id, ...)` and `idx_edges_target_kind (target, kind)`.
    - Keep `gqlNeighborhoodIds(id)` defined as a wrapper calling `gqlNeighborhoodIdsMulti([id])` so feature detection in `src/context/index.ts:470` enables batched remote wave hoisting.
@@ -76,3 +76,7 @@ To guarantee seamless operation when pointed at AWS RDS or RDS Proxy without nee
 2. **Transaction-Pooler Discipline:**
    - Every single query uses `"${quotePgSchema(this.schema)}".table_name`.
    - No `SET search_path`, no `LISTEN/NOTIFY`, no session-scoped prepared statement names that assume connection affinity across transactions.
+3. **Runtime Operator Tuning Knobs:**
+   - `SPANNERCG_PG_POOL_MAX`: Maximum connections in the shared process-wide `pg.Pool` (default `16`).
+   - `SPANNERCG_PG_UNNEST_MAX_BYTES`: Per-`UNNEST` statement UTF-8 payload ceiling alongside row-count caps so multi-MiB source bodies or docstrings never approach V8 string or PostgreSQL wire limits (default `33554432` / `32 MiB`; always emits at least 1 row per chunk).
+   - `SPANNERCG_PG_GQL_TIMEOUT_MS`: Transaction-local `statement_timeout` (applied via `set_config('statement_timeout', ..., true)`, resetting automatically on `COMMIT`/`ROLLBACK`) bounding server-side directed closure and shortest-path flow-witness traversals (default `30000` ms, `100` ms minimum floor).

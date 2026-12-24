@@ -146,10 +146,16 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       if (extRes.rows.length > 0) {
         const idxRes = await checkPool.query<{ indexname: string }>(
           `SELECT indexname FROM pg_indexes
-           WHERE schemaname = $1 AND tablename = 'nodes' AND indexname = 'idx_nodes_name_trgm'`,
+           WHERE schemaname = $1
+             AND tablename = 'nodes'
+             AND indexname IN ('idx_nodes_name_trgm', 'idx_nodes_qname_trgm')
+           ORDER BY indexname ASC`,
           [trgmCfg.database]
         );
-        expect(idxRes.rows.map((r) => r.indexname)).toEqual(['idx_nodes_name_trgm']);
+        expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+          'idx_nodes_name_trgm',
+          'idx_nodes_qname_trgm',
+        ]);
       }
     } finally {
       await checkPool.end();

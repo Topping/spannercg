@@ -645,14 +645,19 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
           await tx.query(stmt);
         }
 
-        // Create optional `gin_trgm_ops` index on `name_lower` inside its own
-        // SAVEPOINT so `name_lower LIKE ... ESCAPE '\'` substring fallback queries
+        // Create optional `gin_trgm_ops` indexes on `name_lower` and
+        // `lower(qualified_name)` inside a SAVEPOINT so both `OR` arms of
+        // `(name_lower LIKE $3 ESCAPE '\' OR lower(qualified_name) LIKE $3 ESCAPE '\')`
         // run via GIN trigram bitmap scans whenever `pg_trgm` is installed.
         await tx.query('SAVEPOINT sp_trgm_idx');
         try {
           await tx.query(
             `CREATE INDEX IF NOT EXISTS idx_nodes_name_trgm
              ON ${quotedSchema}.nodes USING GIN (name_lower gin_trgm_ops)`
+          );
+          await tx.query(
+            `CREATE INDEX IF NOT EXISTS idx_nodes_qname_trgm
+             ON ${quotedSchema}.nodes USING GIN (lower(qualified_name) gin_trgm_ops)`
           );
           await tx.query('RELEASE SAVEPOINT sp_trgm_idx');
         } catch {
