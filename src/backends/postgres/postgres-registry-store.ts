@@ -67,7 +67,7 @@ import type { PublicSurface } from './type-conformance';
 const PG_REGISTRY_DDL_LOCK_NAMESPACE = 1936748402;
 
 const KEY_READ_PATH_CHUNK = 1_000;
-const UNNEST_SUBCHUNK_ROWS = 10_000;
+export const UNNEST_SUBCHUNK_ROWS = 10_000;
 const PURGE_DATA_CHUNK = 20_000;
 const PURGE_JOBS_CHUNK = 100;
 

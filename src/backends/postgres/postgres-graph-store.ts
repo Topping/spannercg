@@ -66,7 +66,7 @@ void POSTGRES_TYPE_CONFORMANCE_VERIFIED;
 const PG_DDL_LOCK_NAMESPACE = 1936748359;
 const PG_META_CAS_LOCK_NAMESPACE = 1936748360;
 
-const WRITE_ROW_CHUNK = 5_000;
+export const WRITE_ROW_CHUNK = 5_000;
 const VOCAB_ROW_CHUNK = 10_000;
 const DELETE_PATH_CHUNK = 1_000;
 const STREAM_KEY_CHUNK = 2_000;
@@ -1055,8 +1055,9 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   }
 
   async getNodesByName(name: string): Promise<Node[]> {
+    const clamped = clampIndexedString(name, 2000);
     const shim = await this.shimQB();
-    if (shim) return shim.qb.getNodesByName(name);
+    if (shim) return shim.qb.getNodesByName(clamped);
     const rows = await this.q<PgNodeRow>(
       `SELECT id, kind, name, qualified_name, file_path, language,
               start_line, end_line, start_column, end_column,
@@ -1065,7 +1066,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
               decorators, type_parameters, return_type, file_seq, updated_at
        FROM ${this.quotedSchema}.nodes
        WHERE name = $1`,
-      [clampIndexedString(name, 2000)]
+      [clamped]
     );
     return rows.map(rowToNode);
   }
@@ -1073,7 +1074,9 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   async getNodesByNames(names: string[]): Promise<Map<string, Node[]>> {
     this.assertOpen();
     const shim = await this.shimQB();
-    if (shim) return new Map(names.map((n) => [n, shim.qb.getNodesByName(n)]));
+    if (shim) {
+      return new Map(names.map((n) => [n, shim.qb.getNodesByName(clampIndexedString(n, 2000))]));
+    }
     const out = new Map<string, Node[]>();
     for (const n of names) out.set(n, []);
     if (names.length === 0) return out;
@@ -1097,7 +1100,14 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   async getNodesByLowerNames(lowerNames: string[]): Promise<Map<string, Node[]>> {
     this.assertOpen();
     const shim = await this.shimQB();
-    if (shim) return new Map(lowerNames.map((n) => [n, shim.qb.getNodesByLowerName(n)]));
+    if (shim) {
+      return new Map(
+        lowerNames.map((n) => [
+          n,
+          shim.qb.getNodesByLowerName(clampIndexedString(n.toLowerCase(), 2000)),
+        ])
+      );
+    }
     const out = new Map<string, Node[]>();
     for (const n of lowerNames) out.set(n, []);
     if (lowerNames.length === 0) return out;
@@ -1122,7 +1132,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
 
   async getNodesByNamePrefix(prefix: string, limit = 20): Promise<Node[]> {
     const shim = await this.shimQB();
-    if (shim) return shim.qb.getNodesByNamePrefix(prefix, limit);
+    if (shim) return shim.qb.getNodesByNamePrefix(stripNullBytes(prefix), limit);
     const pat = `${escapePgLike(prefix)}%`;
     const rows = await this.q<PgNodeRow>(
       `SELECT id, kind, name, qualified_name, file_path, language,
@@ -1140,8 +1150,9 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   }
 
   async getNodesByLowerName(lowerName: string): Promise<Node[]> {
+    const clamped = clampIndexedString(lowerName.toLowerCase(), 2000);
     const shim = await this.shimQB();
-    if (shim) return shim.qb.getNodesByLowerName(lowerName);
+    if (shim) return shim.qb.getNodesByLowerName(clamped);
     const rows = await this.q<PgNodeRow>(
       `SELECT id, kind, name, qualified_name, file_path, language,
               start_line, end_line, start_column, end_column,
@@ -1150,15 +1161,15 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
               decorators, type_parameters, return_type, file_seq, updated_at
        FROM ${this.quotedSchema}.nodes
        WHERE name_lower = $1`,
-      [clampIndexedString(lowerName.toLowerCase(), 2000)]
+      [clamped]
     );
     return rows.map(rowToNode);
   }
 
   async getNodesByQualifiedNameExact(qualifiedName: string): Promise<Node[]> {
-    const shim = await this.shimQB();
-    if (shim) return shim.qb.getNodesByQualifiedNameExact(qualifiedName);
     const clamped = clampIndexedString(qualifiedName, 4000);
+    const shim = await this.shimQB();
+    if (shim) return shim.qb.getNodesByQualifiedNameExact(clamped);
     const rows = await this.q<PgNodeRow>(
       `SELECT id, kind, name, qualified_name, file_path, language,
               start_line, end_line, start_column, end_column,

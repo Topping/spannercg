@@ -6,23 +6,28 @@
  * `batchwrite-recovery-omni.test.ts` with comprehensive live-PostgreSQL 18+
  * verification under the non-superuser `pgEnv.appUrl` role and `egress-guard.cjs`:
  *   1. >65,535-parameter wire ceiling bypass via columnar `UNNEST`: single
- *      `storeFileBundles` call pushing 4,200+ `nodes` (92,400+ column values)
- *      + 10,500+ `edges` (105,000+ column values) + 4,200+ `unresolved_refs`,
- *      plus single `RegistryStore.pushFileBundles` call pushing 10,500+
- *      `symbol_defs` + 10,500+ `symbol_refs` (>168,000 column values).
+ *      `storeFileBundles` call pushing 4,200 `nodes` (`<= WRITE_ROW_CHUNK`,
+ *      92,400 cells in a single `UNNEST` wave) + 10,500 `edges` + 4,200
+ *      `unresolved_refs`, plus single `RegistryStore.pushFileBundles` call
+ *      pushing 10,500 `symbol_defs` + 10,500 `symbol_refs` (80,000 array cells
+ *      + `$1` `repo_id` in the first `UNNEST_SUBCHUNK_ROWS` `symbol_refs` wave).
  *   2. UTF-8 byte-budget chunking (`SPANNERCG_PG_UNNEST_MAX_BYTES`): starved
- *      4 KiB & 1 KiB multi-chunk splits on fat `putFileContents` bodies,
- *      fat `nodes` docstrings/signatures, and `RegistryStore.pushFileBundles`
- *      produce 100% identical remote state to the default 32 MiB budget.
+ *      4 KiB, 2 KiB, & 1 KiB multi-chunk splits (verified directly via live
+ *      wire `UNNEST` statement counts and `chunkRowsByByteBudget`) on fat
+ *      `putFileContents` bodies, fat `nodes` docstrings/signatures, and
+ *      `RegistryStore.pushFileBundles` produce 100% identical remote state to
+ *      the default 32 MiB budget.
  *   3. Embedded `\u0000` NUL-byte sanitization across every graph & registry
  *      text/JSON column without `SQLSTATE 22021`.
  *   4. >2,704-byte B-tree index safety on high-entropy incompressible 3,900-byte
  *      ASCII and 3,900-byte multi-byte CJK/emoji `qualified_name` values (plus
- *      overlong surrogate-boundary clamping) across `left(qualified_name, 600)`
- *      and `gin_trgm_ops` indexes under both `SearchShim` and `SPANNERCG_NO_SEARCH_SHIM=1`.
+ *      >4,000-byte surrogate-boundary clamping) across `left(qualified_name, 600)`
+ *      and `gin_trgm_ops` indexes identically under both `SearchShim` and
+ *      `SPANNERCG_NO_SEARCH_SHIM=1`.
  *   5. Intra-batch PK duplicates, partial/identical replay idempotency (`SQLSTATE 21000`
  *      proof across graph & registry even under multi-chunk concurrent waves),
- *      Stage-1 un-receipted crash/orphan healing (`T3`, `T4 + F6`), and stale-job
+ *      Stage-1 un-receipted crash/orphan healing (`T3`, `T4 + F6`), `F4(b)` SCIP
+ *      `pushRegistry` partial-wave `__pending__` crash recovery, and stale-job
  *      `plannedHeal` cross-file incoming edge restoration.
  */
 
@@ -32,11 +37,19 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { CodeGraph } from '../src/index';
 import { quotePgSchema } from '../src/backends/postgres/pg-ident';
+import type { Pool, PoolClient } from '../src/backends/postgres/pg-pool';
+import {
+  WRITE_ROW_CHUNK,
+  chunkRowsByByteBudget,
+  resolvePgUnnestByteBudget,
+} from '../src/backends/postgres/postgres-graph-store';
+import { UNNEST_SUBCHUNK_ROWS } from '../src/backends/postgres/postgres-registry-store';
 import type { QueryBuilder } from '../src/db/queries';
 import { pushGraphToSpanner } from '../src/db/spanner-push';
 import { SpannerStore, type SpannerStoreOptions } from '../src/db/spanner-store';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { JobLedger, newJobId } from '../src/registry/job-ledger';
+import { pushRegistry } from '../src/registry/registry-push';
 import {
   RegistryStore,
   type RegistryConfig,
@@ -139,6 +152,108 @@ function hasLoneSurrogate(s: string): boolean {
   return false;
 }
 
+// ---- minimal SCIP proto3 helpers for F4(b) pushRegistry parity ----
+function varint(n: number): number[] {
+  const out: number[] = [];
+  do {
+    let b = n & 0x7f;
+    n = Math.floor(n / 128);
+    if (n > 0) b |= 0x80;
+    out.push(b);
+  } while (n > 0);
+  return out;
+}
+function field(num: number, wt: number): number[] {
+  return varint((num << 3) | wt);
+}
+function lenDelim(num: number, payload: number[]): number[] {
+  return [...field(num, 2), ...varint(payload.length), ...payload];
+}
+function str(num: number, s: string): number[] {
+  return lenDelim(num, [...Buffer.from(s, 'utf8')]);
+}
+function vint(num: number, n: number): number[] {
+  return [...field(num, 0), ...varint(n)];
+}
+function occ(line: number, symbol: string, roles = 0): number[] {
+  return lenDelim(2, [
+    ...lenDelim(8, [...vint(1, line), ...vint(2, 0), ...vint(3, 5)]),
+    ...str(2, symbol),
+    ...(roles ? vint(3, roles) : []),
+  ]);
+}
+function scipDoc(relPath: string, parts: number[][]): number[] {
+  return lenDelim(2, [...str(1, relPath), ...parts.flat()]);
+}
+
+interface UnnestInsertCounts {
+  nodes: number;
+  fileContents: number;
+  symbolDefs: number;
+}
+
+/**
+ * Transparently count live `INSERT INTO ... unnest(...)` statements executed on
+ * a real `pg.Pool` during `fn()` without mocking or altering query execution.
+ */
+async function observeLiveUnnestInserts<T>(
+  pool: Pool,
+  fn: () => Promise<T>
+): Promise<{ result: T; counts: UnnestInsertCounts }> {
+  const counts: UnnestInsertCounts = { nodes: 0, fileContents: 0, symbolDefs: 0 };
+  const origConnect = pool.connect;
+
+  const recordSql = (text: unknown): void => {
+    if (typeof text !== 'string' || !/\bunnest\s*\(/i.test(text)) return;
+    if (/\bINSERT\s+INTO\s+"[^"]+"\.nodes\b/i.test(text)) counts.nodes++;
+    else if (/\bINSERT\s+INTO\s+"[^"]+"\.file_contents\b/i.test(text)) counts.fileContents++;
+    else if (/\bINSERT\s+INTO\s+"[^"]+"\.symbol_defs\b/i.test(text)) counts.symbolDefs++;
+  };
+
+  pool.connect = ((
+    cb?: (
+      err: Error | undefined,
+      client: PoolClient | undefined,
+      done: (release?: unknown) => void
+    ) => void
+  ): Promise<PoolClient> | void => {
+    if (typeof cb === 'function') {
+      return origConnect.call(pool, cb);
+    }
+    return (origConnect.call(pool) as Promise<PoolClient>).then((client) => {
+      const origClientQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+      const origRelease = client.release.bind(client);
+
+      (client as unknown as { query: (...args: unknown[]) => unknown }).query = (
+        ...args: unknown[]
+      ) => {
+        const first = args[0];
+        recordSql(
+          typeof first === 'string'
+            ? first
+            : (first as { text?: string } | null | undefined)?.text
+        );
+        return origClientQuery(...args);
+      };
+
+      client.release = ((err?: Error | boolean) => {
+        (client as unknown as { query: (...args: unknown[]) => unknown }).query = origClientQuery;
+        client.release = origRelease;
+        return origRelease(err);
+      }) as PoolClient['release'];
+
+      return client;
+    });
+  }) as Pool['connect'];
+
+  try {
+    const result = await fn();
+    return { result, counts };
+  } finally {
+    pool.connect = origConnect;
+  }
+}
+
 describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & retry recovery (REQ-PAR-05)', () => {
   let pgEnv!: PgTestEnvironment;
   const graphSchemas = new Set<string>();
@@ -207,14 +322,21 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
     await pgEnv.stop();
   }, 120_000);
 
-  it('bypasses PostgreSQL 65,535 uint16 bind-parameter ceiling via columnar UNNEST for 4,200+ nodes (92,400+ col values), 10,500+ edges, and 10,500+ registry defs/refs', async () => {
+  it('bypasses PostgreSQL 65,535 uint16 bind-parameter ceiling in single UNNEST waves on nodes (92,400 cells) and symbol_refs (80,000+ cells) plus 10,500+ bulk edges & symbol_defs', async () => {
     const gStore = await SpannerStore.create(graphCfg('65k-graph'));
     const rStore = await RegistryStore.create(regCfg('65k-reg'));
+    const savedBudget = process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
+    delete process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
 
-    const NODE_COUNT = 4_200; // 4,200 * 22 = 92,400 column values (> 65,535!)
-    const EDGE_COUNT = 10_500; // 10,500 * 10 = 105,000 column values (> 65,535!)
-    const REF_COUNT = 4_200; // 4,200 * 12 = 50,400 column values
-    const REG_SYM_COUNT = 10_500; // 10,500 defs + 10,500 refs (> 168,000 column values!)
+    const NODE_COUNT = 4_200; // <= WRITE_ROW_CHUNK (5,000): single UNNEST wave of 4,200 * 22 = 92,400 cells (> 65,535!)
+    const EDGE_COUNT = 10_500; // multi-subchunk UNNEST bulk write across WRITE_ROW_CHUNK (5,000) slices
+    const REF_COUNT = 4_200; // single UNNEST wave of 4,200 * 12 = 50,400 cells
+    const REG_SYM_COUNT = 10_500; // symbol_refs first UNNEST_SUBCHUNK_ROWS (10,000) wave carries 10,000 * 8 = 80,000 array cells + $1 (> 65,535!)
+
+    // Mechanically pin that `nodes` and `symbol_refs` each cross >65,535 cells in ONE UNNEST statement:
+    expect(NODE_COUNT).toBeLessThanOrEqual(WRITE_ROW_CHUNK);
+    expect(NODE_COUNT * 22).toBeGreaterThan(65_535);
+    expect(Math.min(REG_SYM_COUNT, UNNEST_SUBCHUNK_ROWS) * 8).toBeGreaterThan(65_535);
 
     try {
       const nodes: Node[] = Array.from({ length: NODE_COUNT }, (_, i) => ({
@@ -262,7 +384,7 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
         nodeCount: NODE_COUNT,
       };
 
-      // Single `storeFileBundles` call pushing 92,400+ node column values & 105,000+ edge column values
+      // Single `storeFileBundles` call: `nodes` executes ONE UNNEST with 92,400 cell values (> 65,535)
       await gStore.storeFileBundles([{ nodes, edges, refs, file }]);
 
       const graphCounts = await gStore.getNodeAndEdgeCount();
@@ -332,16 +454,20 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
         `acme.ext.extSym_${REG_SYM_COUNT - 1}`
       );
     } finally {
+      if (savedBudget === undefined) delete process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
+      else process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = savedBudget;
       await gStore.close().catch(() => undefined);
       await rStore.close().catch(() => undefined);
     }
   }, 180_000);
 
-  it('UTF-8 byte-budget chunking (SPANNERCG_PG_UNNEST_MAX_BYTES): starved 4KiB & 1KiB budgets split fat putFileContents, docstrings/signatures, and registry writes identically to default 32MiB budget', async () => {
+  it('UTF-8 byte-budget chunking (SPANNERCG_PG_UNNEST_MAX_BYTES): directly proves multi-chunk UNNEST splitting on the wire and matches default 32MiB graph & registry outputs 1:1', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-pg-bytecap-'));
     const storeStarved = await SpannerStore.create(graphCfg('bytecap-starved'));
     const storeDefault = await SpannerStore.create(graphCfg('bytecap-default'));
-    const regStarved = await RegistryStore.create(regCfg('bytecap-reg'));
+    const regStarved = await RegistryStore.create(regCfg('bytecap-reg-starved'));
+    const regDefault = await RegistryStore.create(regCfg('bytecap-reg-default'));
+    const sharedPool = (storeStarved as unknown as { pool: Pool }).pool;
     const savedBudget = process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
 
     try {
@@ -370,78 +496,132 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
         .db;
 
       // Push A: starved 1,024-byte UNNEST budget (every fat node & file_contents row
-      // exceeds 1 KiB -> forces 1-row-per-chunk progress across all files!)
+      // exceeds 1 KiB -> forces multi-chunk UNNEST splitting across all 8 files!)
       process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = '1024';
-      await pushGraphToSpanner({
-        raw,
-        queries,
-        store: storeStarved,
-        projectRoot: dir,
-        full: true,
-        storeSource: true,
-      });
+      expect(resolvePgUnnestByteBudget()).toBe(1024);
+      const { counts: starvedPushCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        pushGraphToSpanner({
+          raw,
+          queries,
+          store: storeStarved,
+          projectRoot: dir,
+          full: true,
+          storeSource: true,
+        })
+      );
+      expect(starvedPushCounts.nodes).toBeGreaterThanOrEqual(FILE_COUNT);
+      expect(starvedPushCounts.fileContents).toBeGreaterThanOrEqual(FILE_COUNT);
 
-      // Also verify `putFileContents` directly with a 48 KiB single row + multiple 12 KiB rows under 4 KiB budget
+      // Direct `putFileContents` with a 48 KiB single row + 7x 18 KiB rows under 4 KiB budget:
       process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = '4096';
+      expect(resolvePgUnnestByteBudget()).toBe(4096);
       const allPaths = [...expectedBodies.keys()];
       const starvedFiles = await storeStarved.getAllFiles();
       const hashByPath = new Map(starvedFiles.map((f) => [f.path, f.contentHash]));
       const fatOverrideBody = `export const MEGA = "${'Ω'.repeat(24_000)}";\n`; // >48 KiB UTF-8
-      await storeStarved.putFileContents([
-        ...allPaths.map((p) => ({
-          path: p,
-          content: p === 'mod0.ts' ? fatOverrideBody : expectedBodies.get(p)!.content,
-          contentHash: hashByPath.get(p)!,
-        })),
-      ]);
+      const putEntries = allPaths.map((p) => ({
+        path: p,
+        content: p === 'mod0.ts' ? fatOverrideBody : expectedBodies.get(p)!.content,
+        contentHash: hashByPath.get(p)!,
+      }));
+      const plannedPutChunks = chunkRowsByByteBudget(
+        putEntries,
+        WRITE_ROW_CHUNK,
+        resolvePgUnnestByteBudget(),
+        (e) =>
+          64 +
+          Buffer.byteLength(e.path, 'utf8') +
+          Buffer.byteLength(e.content, 'utf8') +
+          Buffer.byteLength(e.contentHash, 'utf8')
+      );
+      expect(plannedPutChunks.length).toBe(FILE_COUNT);
+
+      const { counts: starvedPutCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        storeStarved.putFileContents(putEntries)
+      );
+      expect(starvedPutCounts.fileContents).toBe(FILE_COUNT);
 
       // Registry push under starved 2 KiB byte budget:
       process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = '2048';
+      expect(resolvePgUnnestByteBudget()).toBe(2048);
       await regStarved.ensureRepo('acme/bytecap', { graphDatabase: 'cg-bytecap' });
+      const allRegHashes: Buffer[] = [];
       const regBundles: RegistryFileBundle[] = Array.from({ length: 12 }, (_, i) => ({
         path: `mod${i}.ts`,
         fingerprint: `fp-${i}`,
-        defs: Array.from({ length: 6 }, (__, j) => ({
-          symbolHash: makeHash32(i * 100 + j + 1),
-          symbolNorm: `acme.bytecap.mod${i}.sym_${j}_${'z'.repeat(300)}`,
-          symbolFull: `scip-ts npm bytecap 1.0 mod${i}.ts/sym_${j}_${'w'.repeat(400)}().`,
-          nodeId: `fn:${i}:${j}`,
-          kind: 'function',
-        })),
-        refs: [],
+        defs: Array.from({ length: 6 }, (__, j) => {
+          const h = makeHash32(i * 100 + j + 1);
+          allRegHashes.push(h);
+          return {
+            symbolHash: h,
+            symbolNorm: `acme.bytecap.mod${i}.sym_${j}_${'z'.repeat(300)}`,
+            symbolFull: `scip-ts npm bytecap 1.0 mod${i}.ts/sym_${j}_${'w'.repeat(400)}().`,
+            nodeId: `fn:${i}:${j}`,
+            kind: 'function',
+          };
+        }),
+        refs: [
+          {
+            symbolHash: makeHash32(9_000 + i),
+            symbolNorm: `acme.bytecap.ext.ref_${i}_${'q'.repeat(250)}`,
+            symbolFull: `scip-ts npm ext 1.0 ext.ts/ref_${i}().`,
+            edgeKind: 'calls',
+            nodeId: `fn:${i}:0`,
+            occCount: i + 1,
+            firstLine: i + 2,
+          },
+        ],
       }));
-      await regStarved.pushFileBundles(
-        'acme/bytecap',
-        regBundles,
-        [],
-        { defKeys: new Map(), refKeys: new Map() }
-      );
-      expect(await regStarved.countRepoData('acme/bytecap')).toEqual({
-        files: 12,
-        defs: 72,
-        refs: 0,
-        jobs: 0,
-      });
+      for (let i = 0; i < 12; i++) allRegHashes.push(makeHash32(9_000 + i));
 
-      // Push B: default 32 MiB budget + identical fatOverrideBody on mod0.ts
+      const { counts: starvedRegCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        regStarved.pushFileBundles(
+          'acme/bytecap',
+          regBundles,
+          [],
+          { defKeys: new Map(), refKeys: new Map() }
+        )
+      );
+      expect(starvedRegCounts.symbolDefs).toBeGreaterThan(1);
+
+      // Push B: default 32 MiB budget for BOTH graph & registry — verify single-chunk
+      // execution AND 1:1 output equivalence with the starved multi-chunk pushes!
       delete process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
-      await pushGraphToSpanner({
-        raw,
-        queries,
-        store: storeDefault,
-        projectRoot: dir,
-        full: true,
-        storeSource: true,
-      });
-      await storeDefault.putFileContents([
-        {
-          path: 'mod0.ts',
-          content: fatOverrideBody,
-          contentHash: hashByPath.get('mod0.ts')!,
-        },
-      ]);
+      const { counts: defaultPushCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        pushGraphToSpanner({
+          raw,
+          queries,
+          store: storeDefault,
+          projectRoot: dir,
+          full: true,
+          storeSource: true,
+        })
+      );
+      expect(defaultPushCounts.nodes).toBe(1);
+      expect(defaultPushCounts.fileContents).toBe(1);
+      expect(starvedPushCounts.nodes).toBeGreaterThan(defaultPushCounts.nodes);
+      expect(starvedPushCounts.fileContents).toBeGreaterThan(defaultPushCounts.fileContents);
+
+      const { counts: defaultPutCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        storeDefault.putFileContents(putEntries)
+      );
+      expect(defaultPutCounts.fileContents).toBe(1);
+      expect(starvedPutCounts.fileContents).toBeGreaterThan(defaultPutCounts.fileContents);
+
+      await regDefault.ensureRepo('acme/bytecap', { graphDatabase: 'cg-bytecap' });
+      const { counts: defaultRegCounts } = await observeLiveUnnestInserts(sharedPool, () =>
+        regDefault.pushFileBundles(
+          'acme/bytecap',
+          regBundles,
+          [],
+          { defKeys: new Map(), refKeys: new Map() }
+        )
+      );
+      expect(defaultRegCounts.symbolDefs).toBe(1);
+      expect(starvedRegCounts.symbolDefs).toBeGreaterThan(defaultRegCounts.symbolDefs);
       cg.destroy();
 
+      // 1:1 Graph & file_contents parity (starved vs default budget):
       const dumpStarved = await storeStarved.dumpGraphForVerification();
       const dumpDefault = await storeDefault.dumpGraphForVerification();
       expect(dumpStarved.nodes.length).toBeGreaterThan(0);
@@ -453,17 +633,36 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
       expect(bodiesStarved).toEqual(bodiesDefault);
       expect(bodiesStarved.get('mod0.ts')).toBe(fatOverrideBody);
 
-      // Verify full multi-KB docstrings survived intact without truncation
       const fn0Starved = (await storeStarved.getNodesByName('fn0'))[0]!;
       const fn0Default = (await storeDefault.getNodesByName('fn0'))[0]!;
       expect(fn0Starved.docstring?.length).toBeGreaterThan(5_000);
       expect(fn0Starved.docstring).toBe(fn0Default.docstring);
+
+      // 1:1 Registry parity (2 KiB starved budget vs 32 MiB default budget):
+      expect(await regStarved.countRepoData('acme/bytecap')).toEqual({
+        files: 12,
+        defs: 72,
+        refs: 12,
+        jobs: 0,
+      });
+      expect(await regStarved.countRepoData('acme/bytecap')).toEqual(
+        await regDefault.countRepoData('acme/bytecap')
+      );
+      expect(await regStarved.getRegistryFiles('acme/bytecap')).toEqual(
+        await regDefault.getRegistryFiles('acme/bytecap')
+      );
+      const [lookupsStarved, lookupsDefault] = await Promise.all([
+        Promise.all(allRegHashes.map((h) => regStarved.lookupSymbol(h))),
+        Promise.all(allRegHashes.map((h) => regDefault.lookupSymbol(h))),
+      ]);
+      expect(lookupsStarved).toEqual(lookupsDefault);
     } finally {
       if (savedBudget === undefined) delete process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
       else process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = savedBudget;
       await storeStarved.close().catch(() => undefined);
       await storeDefault.close().catch(() => undefined);
       await regStarved.close().catch(() => undefined);
+      await regDefault.close().catch(() => undefined);
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 180_000);
@@ -650,25 +849,41 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
       expect(gotClamped!.qualifiedName.includes('\uFFFD')).toBe(false);
       expect(hasLoneSurrogate(gotClamped!.qualifiedName)).toBe(false);
 
-      // Query exact & substring matches on the 3,900-byte `qualified_name`s under BOTH
-      // `SearchShim` and `SPANNERCG_NO_SEARCH_SHIM=1` (exercising `idx_nodes_qualified_name`
+      // Query exact & substring matches on 3,900-byte AND >4,000-byte unclamped `qualified_name`s
+      // under BOTH `SearchShim` and `SPANNERCG_NO_SEARCH_SHIM=1` (exercising `idx_nodes_qualified_name`
       // `left(qualified_name, 600)` + `idx_nodes_qname_trgm` `gin_trgm_ops`)!
+      const overlongWithEmbeddedNul =
+        overlongMultibyte4800.slice(0, 12) + '\u0000' + overlongMultibyte4800.slice(12);
+      expect(await gStore.hasSearchShim()).toBe(true);
       expect(
         (await gStore.getNodesByQualifiedNameExact(`pkg.${incompAscii3900}`)).map((n) => n.id)
       ).toEqual(['fn:nul:alpha']);
       expect(
         (await gStore.getNodesByQualifiedNameExact(incompMultibyte3900)).map((n) => n.id)
       ).toEqual(['cls:btree:multibyte']);
+      expect(
+        (await gStore.getNodesByQualifiedNameExact(overlongMultibyte4800)).map((n) => n.id)
+      ).toEqual(['cls:btree:clamped']);
+      expect(
+        (await gStore.getNodesByQualifiedNameExact(overlongWithEmbeddedNul)).map((n) => n.id)
+      ).toEqual(['cls:btree:clamped']);
 
       const savedNoShim = process.env.SPANNERCG_NO_SEARCH_SHIM;
       process.env.SPANNERCG_NO_SEARCH_SHIM = '1';
       try {
+        expect(await gStore.hasSearchShim()).toBe(false);
         expect(
           (await gStore.getNodesByQualifiedNameExact(`pkg.${incompAscii3900}`)).map((n) => n.id)
         ).toEqual(['fn:nul:alpha']);
         expect(
           (await gStore.getNodesByQualifiedNameExact(incompMultibyte3900)).map((n) => n.id)
         ).toEqual(['cls:btree:multibyte']);
+        expect(
+          (await gStore.getNodesByQualifiedNameExact(overlongMultibyte4800)).map((n) => n.id)
+        ).toEqual(['cls:btree:clamped']);
+        expect(
+          (await gStore.getNodesByQualifiedNameExact(overlongWithEmbeddedNul)).map((n) => n.id)
+        ).toEqual(['cls:btree:clamped']);
 
         const tailHitsAscii = await gStore.searchNodes(asciiTailToken.toLowerCase(), {
           limit: 10,
@@ -1306,98 +1521,141 @@ describePg('PostgreSQL bulk scale, wire limits, sanitization, B-tree limits & re
       fs.rmSync(dirB, { recursive: true, force: true });
     }
 
-    // Part C: Registry receipt-last multi-group split crash recovery (`F4(b)` parity):
-    //         mid-push failure leaves `__pending__` sentinel, retry converges & shrinks
-    //         stale keys, and a deleted pending file purges all partial def/ref rows!
+    // Part C: Registry receipt-last multi-group split crash recovery (`F4(b)` 1:1 parity
+    //         with `batchwrite-recovery-omni.test.ts:314-390` via `pushRegistry()` on a SCIP fixture):
+    const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-pg-f4b-scip-'));
     const rStoreF4b = await RegistryStore.create(regCfg('f4b-sentinel'));
     const savedMaxMods = process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS;
     try {
-      await rStoreF4b.ensureRepo('org/f4b', { graphDatabase: 'cg-f4b' });
-      await rStoreF4b.ensureRepo('org/f4b-del', { graphDatabase: 'cg-f4b-del' });
+      // Single TS file with `fnCount` exported functions and `extCount` external symbol uses
+      // (~15*11 + 10*14 + 3 = 308 mutations > 100 -> forces multi-group split!).
+      const writeGenFile = (fnCount: number, extCount: number): string => {
+        const lines: string[] = [];
+        const scipOccurrences: number[][] = [];
+        for (let i = 0; i < fnCount; i++) {
+          const lineIdx = lines.length;
+          lines.push(`export function genFn${i}(): number { return ${i}; }`);
+          scipOccurrences.push(occ(lineIdx, `scip-ts npm pkg 1.0 \`gen\`/genFn${i}().`, 1));
+          if (i < extCount) {
+            scipOccurrences.push(occ(lineIdx, `scip-ts npm extpkg 1.0 \`ext\`/extCall${i}().`, 0));
+          }
+        }
+        fs.writeFileSync(path.join(dirC, 'generated.ts'), lines.join('\n') + '\n');
+        const outScipPath = path.join(dirC, 'index.scip');
+        fs.writeFileSync(outScipPath, Buffer.from(scipDoc('generated.ts', scipOccurrences)));
+        return outScipPath;
+      };
+
+      const scipPath1 = writeGenFile(15, 10);
+      const cgC = await CodeGraph.init(dirC, { index: false });
+      await cgC.indexAll({ scipIndexPath: scipPath1 });
+      const queriesC = (cgC as unknown as { queries: QueryBuilder }).queries;
+      const rawC = (
+        queriesC as unknown as {
+          db: { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
+        }
+      ).db;
+
       process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS = '100';
 
-      const mkSplitBundle = (defCount: number, refCount: number, fp: string): RegistryFileBundle => ({
-        path: 'generated.ts',
-        fingerprint: fp,
-        defs: Array.from({ length: defCount }, (_, i) => ({
-          symbolHash: makeHash32(50_000 + i),
-          symbolNorm: `gen.fn_${i}`,
-          symbolFull: `scip-ts npm gen 1 generated.ts/fn_${i}().`,
-          nodeId: `fn:gen:${i}`,
-          kind: 'function',
-        })),
-        refs: Array.from({ length: refCount }, (_, i) => ({
-          symbolHash: makeHash32(60_000 + i),
-          symbolNorm: `ext.call_${i}`,
-          symbolFull: `scip-ts npm ext 1 ext.ts/call_${i}().`,
-          edgeKind: 'calls',
-          nodeId: `fn:gen:${i}`,
-          occCount: 1,
-          firstLine: i + 1,
-        })),
-      });
-
-      // (1) Fail after request 2 (`__pending__` sentinel + preReceiptDataGroups committed, final receipt un-written)
+      // (1) Fail after request 2 (`__pending__` sentinel + data chunks committed, final receipt NOT yet written):
       process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER = '2';
       await expect(
-        rStoreF4b.pushFileBundles(
-          'org/f4b',
-          [mkSplitBundle(15, 10, 'fp-gen-v1')],
-          [],
-          { defKeys: new Map(), refKeys: new Map() }
-        )
+        pushRegistry({
+          raw: rawC,
+          queries: queriesC,
+          store: rStoreF4b,
+          repoId: 'org/gen',
+          graphDatabase: 'cg-gen',
+        })
       ).rejects.toThrow(/SPANNERCG_TEST_REGISTRY_FAIL_AFTER tripped/);
       delete process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
-      expect((await rStoreF4b.getRegistryFiles('org/f4b')).get('generated.ts')).toBe('__pending__');
 
-      // (2) Retry heals completely and stamps final receipt
-      const exist1 = await rStoreF4b.getExistingSymbolKeys('org/f4b', ['generated.ts']);
-      await rStoreF4b.pushFileBundles('org/f4b', [mkSplitBundle(15, 10, 'fp-gen-v1')], [], exist1);
-      expect((await rStoreF4b.getRegistryFiles('org/f4b')).get('generated.ts')).toBe('fp-gen-v1');
-      expect(await rStoreF4b.countRepoData('org/f4b')).toEqual({
+      expect((await rStoreF4b.getRegistryFiles('org/gen')).get('generated.ts')).toBe(
+        '__pending__'
+      );
+
+      // (2) Re-run heals completely and writes final receipt:
+      const push1 = await pushRegistry({
+        raw: rawC,
+        queries: queriesC,
+        store: rStoreF4b,
+        repoId: 'org/gen',
+        graphDatabase: 'cg-gen',
+      });
+      expect(push1.filesPushed).toBe(1);
+      expect(await rStoreF4b.countRepoData('org/gen')).toEqual({
         files: 1,
         defs: 15,
         refs: 10,
         jobs: 0,
       });
 
-      // (3) Shrink file to 6 defs + 3 refs -> stale keys deleted cleanly
-      const exist2 = await rStoreF4b.getExistingSymbolKeys('org/f4b', ['generated.ts']);
-      await rStoreF4b.pushFileBundles('org/f4b', [mkSplitBundle(6, 3, 'fp-gen-v2')], [], exist2);
-      expect(await rStoreF4b.countRepoData('org/f4b')).toEqual({
+      // (3) Shrink file to 6 defs + 3 refs -> stale keys deleted cleanly under MAX_GROUP_MODS=100:
+      const scipPath2 = writeGenFile(6, 3);
+      await cgC.sync({ scipIndexPath: scipPath2 });
+      const push2 = await pushRegistry({
+        raw: rawC,
+        queries: queriesC,
+        store: rStoreF4b,
+        repoId: 'org/gen',
+        graphDatabase: 'cg-gen',
+      });
+      expect(push2.filesPushed).toBe(1);
+      expect(await rStoreF4b.countRepoData('org/gen')).toEqual({
         files: 1,
         defs: 6,
         refs: 3,
         jobs: 0,
       });
 
-      // (4) Crash on brand-new oversized file (`org/f4b-del`), then remove file -> purges all partial rows
+      // (4) Brand-new oversized file (`org/gen-eph`) crashes after preReceiptDataGroups
+      //     (asserting `defs === 12` & `refs === 8` partial-row preconditions!), then is
+      //     deleted locally before retry -> sentinel receipt drives `removed` cleanup!
+      const scipPath3 = writeGenFile(12, 8);
+      await cgC.sync({ scipIndexPath: scipPath3 });
       process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER = '2';
       await expect(
-        rStoreF4b.pushFileBundles(
-          'org/f4b-del',
-          [mkSplitBundle(12, 8, 'fp-eph')],
-          [],
-          { defKeys: new Map(), refKeys: new Map() }
-        )
+        pushRegistry({
+          raw: rawC,
+          queries: queriesC,
+          store: rStoreF4b,
+          repoId: 'org/gen-eph',
+          graphDatabase: 'cg-gen-eph',
+        })
       ).rejects.toThrow(/SPANNERCG_TEST_REGISTRY_FAIL_AFTER tripped/);
       delete process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
-      expect((await rStoreF4b.getRegistryFiles('org/f4b-del')).get('generated.ts')).toBe(
+
+      expect((await rStoreF4b.getRegistryFiles('org/gen-eph')).get('generated.ts')).toBe(
         '__pending__'
       );
-      const existDel = await rStoreF4b.getExistingSymbolKeys('org/f4b-del', ['generated.ts']);
-      await rStoreF4b.pushFileBundles('org/f4b-del', [], ['generated.ts'], existDel);
-      expect(await rStoreF4b.countRepoData('org/f4b-del')).toEqual({
+      expect((await rStoreF4b.countRepoData('org/gen-eph')).defs).toBe(12);
+      expect((await rStoreF4b.countRepoData('org/gen-eph')).refs).toBe(8);
+
+      fs.unlinkSync(path.join(dirC, 'generated.ts'));
+      await cgC.sync();
+      const push3 = await pushRegistry({
+        raw: rawC,
+        queries: queriesC,
+        store: rStoreF4b,
+        repoId: 'org/gen-eph',
+        graphDatabase: 'cg-gen-eph',
+      });
+      expect(push3.filesRemoved).toBe(1);
+      expect((await rStoreF4b.getRegistryFiles('org/gen-eph')).size).toBe(0);
+      expect(await rStoreF4b.countRepoData('org/gen-eph')).toEqual({
         files: 0,
         defs: 0,
         refs: 0,
         jobs: 0,
       });
+      cgC.destroy();
     } finally {
       delete process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
       if (savedMaxMods === undefined) delete process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS;
       else process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS = savedMaxMods;
       await rStoreF4b.close().catch(() => undefined);
+      fs.rmSync(dirC, { recursive: true, force: true });
     }
   }, 180_000);
 });

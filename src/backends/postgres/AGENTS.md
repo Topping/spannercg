@@ -16,7 +16,7 @@ Every file in `src/backends/postgres/` MUST obey these mechanical and SQL invari
    - The registry catalog lives in a dedicated schema (default `"codegraph_registry"`), and each repository's `graph_database` (`cg-<slug>`) maps to a PostgreSQL schema inside the same database.
    - **Never** execute session-scoped `SET search_path` (only `SET LOCAL` inside an explicit `BEGIN...COMMIT` block is transaction-safe, and explicit `"<schema>".<table>` qualification is preferred everywhere). This ensures 100% compatibility with **AWS RDS Proxy** and **PgBouncer (`pool_mode = transaction`)**.
 2. **Identifier Quoting Choke Point (`pg-ident.ts`):**
-   - PostgreSQL cannot bind schema/table identifiers with `$1`. Every schema interpolation in SQL MUST use `quotePgSchema(schemaName)` from `./pg-ident.ts` (validating `/^(?:cg-[a-z0-9-]{1,60}|codegraph[_-]registry)$/`). Raw `${...}` inside SQL strings is rejected by `postgres-architecture-guards.test.ts`.
+   - PostgreSQL cannot bind schema/table identifiers with `$1`. Every schema interpolation in SQL MUST use `quotePgSchema(schemaName)` from `./pg-ident.ts` (validating `/^(?:cg-[a-z0-9-]{1,60}|codegraph[_-]registry(?:_[a-z0-9_]{1,44})?)$/`). Raw `${...}` inside SQL strings is rejected by `postgres-architecture-guards.test.ts`.
 
 ## 3. PostgreSQL Data-Type, Bulk-Write, & Ordering Gotchas
 
@@ -28,7 +28,7 @@ Every file in `src/backends/postgres/` MUST obey these mechanical and SQL invari
    - Every write method (`storeFileBundles`, `insertEdges`, `putFileContents`, `pushFileBundles`) MUST be **100% idempotent on retry** (never bare `INSERT` without `ON CONFLICT`).
 3. **Strip Embedded `0x00` NUL Bytes & Clamp Indexed Keys:**
    - PostgreSQL UTF-8 `TEXT` rejects `\u0000` (`SQLSTATE 22021`). Sanitize text fields through `stripNullBytes(s)` before binding.
-   - PostgreSQL B-tree index entries cap at `2,704` bytes. Clamp indexed identifier columns (`clampIndexedString(s, 2000)`), or index `left(qualified_name, 2000)` when preserving up to 4,000 bytes in `nodes.qualified_name`.
+   - PostgreSQL B-tree index entries cap at `2,704` bytes. Clamp indexed identifier columns (`clampIndexedString(s, 2000)`), or index `left(qualified_name, 600) COLLATE "C"` (`<= 2,400` UTF-8 bytes even for 4-byte codepoints) when preserving up to 4,000 bytes in `nodes.qualified_name`.
 4. **Canonical Edge Adjacency Order (`compareEdgesCanonical`):**
    - Every per-node edge query (`getOutgoingEdges`, `getIncomingEdges`, `getEdgesForNodes`) MUST sort numerically by `(kind, other_endpoint, line_key, col_key)` where absent `line`/`col` are stored as `-1` (`line_key`, `col_key`). Graph traversal deduplicates parallel edges by "first edge wins" — wrong ordering causes silent MCP output drift.
 
