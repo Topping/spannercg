@@ -68,6 +68,16 @@ import {
 import { defaultSpannerDatabaseId } from '../src/db/spanner-config';
 import { preflightSpanner } from '../src/db/spanner-preflight';
 import { SpannerStore } from '../src/db/spanner-store';
+import { SpannerBackendError } from '../src/errors';
+import {
+  PostgresGraphStore,
+  asPostgresBackendError,
+  classifyPostgresGrpcCode,
+  escapePgLike,
+  extractPgReferenceNameTail,
+  openPostgresGraphStore,
+} from '../src/backends/postgres/postgres-graph-store';
+import { POSTGRES_TYPE_CONFORMANCE_VERIFIED } from '../src/backends/postgres/type-conformance';
 import { RegistryStore } from '../src/registry/registry-store';
 import {
   globalConfigPath,
@@ -826,20 +836,34 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(() => toConnectionProfile({ backend: 'postgres' })).toThrow(/requires "postgresUrl"/);
   });
 
-  it('fails closed in SpannerStore, RegistryStore, and preflightSpanner when backend="postgres" without loading GCP Spanner/ADC', async () => {
+  it('dispatches SpannerStore to PostgresGraphStore while RegistryStore and preflightSpanner fail closed without loading GCP Spanner/ADC', async () => {
     const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     process.env.GOOGLE_APPLICATION_CREDENTIALS = '/nonexistent/spannercg-no-adc.json';
+    const pgUrl = 'postgresql://cg_user@127.0.0.1:5432/spannercg';
     try {
       const pgCoords = {
         backend: 'postgres' as const,
         instance: 'postgres',
         database: 'cg-acme-repo',
-        postgresUrl: 'postgresql://cg_user@127.0.0.1:5432/spannercg',
+        postgresUrl: pgUrl,
       };
-      expect(() => SpannerStore.open(pgCoords)).toThrow(/PostgreSQL graph store adapter not yet wired/);
-      await expect(SpannerStore.create(pgCoords)).rejects.toThrow(
-        /PostgreSQL graph store adapter not yet wired/
-      );
+      const opened = SpannerStore.open(pgCoords);
+      expect(opened).toBeInstanceOf(PostgresGraphStore);
+      await opened.close();
+      await expect(opened.getMetadata('schema_version')).rejects.toThrow(/is closed/);
+
+      // Rejects non-graph schema names (e.g. registry schema or invalid identifier) at open time
+      expect(() =>
+        SpannerStore.open({ ...pgCoords, database: 'codegraph_registry' })
+      ).toThrow(/expected "cg-<lowercase-alnum-hyphen>"/);
+      expect(() =>
+        openPostgresGraphStore({
+          backend: 'cloud',
+          instance: 'inst-1',
+          database: 'cg-acme-repo',
+        })
+      ).toThrow(/requires backend: "postgres"/);
+
       expect(() => RegistryStore.open(pgCoords)).toThrow(
         /PostgreSQL registry store adapter not yet wired/
       );
@@ -855,6 +879,7 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
       expect(preflightRes.checked).toBe(true);
       expect(preflightRes.error).toMatch(/PostgreSQL preflight not yet wired/);
     } finally {
+      await closePostgresPool(pgUrl);
       if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
     }
@@ -1379,5 +1404,87 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(beginFail.executed).toEqual(['BEGIN']);
     expect(beginFail.getReleasedCount()).toBe(1);
     expect(beginFail.getReleasedErr()).toBeInstanceOf(Error);
+  });
+
+  it('PostgresGraphStore pure helpers: type conformance, LIKE escaping, reference tail, and SQLSTATE -> gRPC error mapping + redaction', () => {
+    expect(POSTGRES_TYPE_CONFORMANCE_VERIFIED).toBe(true);
+
+    // escapePgLike escapes \, %, and _ while stripping NUL bytes
+    expect(escapePgLike('plainName')).toBe('plainName');
+    expect(escapePgLike('100%_done\\')).toBe('100\\%\\_done\\\\');
+    expect(escapePgLike('a\u0000b%c_d\\')).toBe('ab\\%c\\_d\\\\');
+
+    // extractPgReferenceNameTail handles dotted and :: qualifiers
+    expect(extractPgReferenceNameTail('util.doThing')).toBe('doThing');
+    expect(extractPgReferenceNameTail('crate::mod::run_task')).toBe('run_task');
+    expect(extractPgReferenceNameTail('bareFn')).toBe('bareFn');
+
+    // classifyPostgresGrpcCode covers every SQLSTATE & network code class
+    expect(classifyPostgresGrpcCode(5)).toBe(5);
+    expect(classifyPostgresGrpcCode(undefined)).toBeUndefined();
+    expect(classifyPostgresGrpcCode('')).toBeUndefined();
+    expect(classifyPostgresGrpcCode('42P01')).toBe(5);
+    expect(classifyPostgresGrpcCode('3F000')).toBe(5);
+    expect(classifyPostgresGrpcCode('23505')).toBe(6);
+    expect(classifyPostgresGrpcCode('42P06')).toBe(6);
+    expect(classifyPostgresGrpcCode('42P07')).toBe(6);
+    expect(classifyPostgresGrpcCode('42501')).toBe(7);
+    expect(classifyPostgresGrpcCode('28P01')).toBe(16);
+    expect(classifyPostgresGrpcCode('28000')).toBe(16);
+    expect(classifyPostgresGrpcCode('57014')).toBe(4);
+    expect(classifyPostgresGrpcCode('ETIMEDOUT')).toBe(4);
+    expect(classifyPostgresGrpcCode('40001')).toBe(10);
+    expect(classifyPostgresGrpcCode('40P01')).toBe(10);
+    expect(classifyPostgresGrpcCode('53300')).toBe(14);
+    expect(classifyPostgresGrpcCode('57P01')).toBe(14);
+    expect(classifyPostgresGrpcCode('08006')).toBe(14);
+    expect(classifyPostgresGrpcCode('ECONNREFUSED')).toBe(14);
+    expect(classifyPostgresGrpcCode('XX000')).toBeUndefined();
+
+    // asPostgresBackendError redacts credentials and preserves SpannerBackendError + grpcCode
+    const rawPgErr = Object.assign(
+      new Error('connect failed for postgresql://cg_user:top_secret_pw@db.example.com:5432/cg'),
+      { code: '42P01' }
+    );
+    const wrapped = asPostgresBackendError(rawPgErr);
+    expect(wrapped).toBeInstanceOf(SpannerBackendError);
+    expect(wrapped.grpcCode).toBe(5);
+    expect((wrapped as unknown as { code?: string }).code).toBe('42P01');
+    expect(wrapped.message).not.toContain('top_secret_pw');
+    expect(wrapped.message).toContain('postgresql://cg_user:***@db.example.com:5432/cg');
+
+    // Already-wrapped SpannerBackendError passes through (or re-redacts if secret present)
+    const cleanBackendErr = new SpannerBackendError('already clean', 14);
+    expect(asPostgresBackendError(cleanBackendErr)).toBe(cleanBackendErr);
+
+    const dirtyBackendErr = new SpannerBackendError(
+      'failed at postgres://admin:leak_me@127.0.0.1:5432/db',
+      14
+    );
+    const scrubbedBackendErr = asPostgresBackendError(dirtyBackendErr);
+    expect(scrubbedBackendErr.grpcCode).toBe(14);
+    expect(scrubbedBackendErr.message).not.toContain('leak_me');
+
+    // Deterministic UUIDv8 ref IDs and vocab rows
+    const refA = {
+      fromNodeId: 'fn:1',
+      referenceName: 'helper',
+      referenceKind: 'calls' as const,
+      line: 12,
+      column: 4,
+      filePath: 'src/a.ts',
+      language: 'typescript' as const,
+    };
+    const id0 = PostgresGraphStore.deterministicRefId(refA, 0);
+    const id1 = PostgresGraphStore.deterministicRefId(refA, 1);
+    expect(id0).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(id1).not.toBe(id0);
+    expect(PostgresGraphStore.deterministicRefId(refA, 0)).toBe(id0);
+
+    expect(PostgresGraphStore.vocabRowsForNode({ name: 'file.ts', kind: 'file' })).toEqual([]);
+    expect(PostgresGraphStore.vocabRowsForNode({ name: 'WorkerService', kind: 'class' })).toEqual([
+      { segment: 'worker', name: 'WorkerService' },
+      { segment: 'service', name: 'WorkerService' },
+    ]);
   });
 });

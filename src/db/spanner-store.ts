@@ -96,6 +96,7 @@ import {
   type SpannerBackendKind,
   type SpannerConnectionProfile,
 } from './connection-profile';
+import { createPostgresGraphStore, openPostgresGraphStore } from '../backends/postgres/postgres-graph-store';
 import {
   createSpannerClient,
   ensureProfileHealthy,
@@ -422,7 +423,7 @@ export class SpannerStore implements GraphStore {
 
   /** Open a store on an EXISTING project database. */
   static open(opts: SpannerStoreOptions): SpannerStore {
-    if (opts.backend === 'postgres') throw new Error('PostgreSQL graph store adapter not yet wired (Phase 1B).');
+    if (opts.backend === 'postgres') return openPostgresGraphStore(opts) as unknown as SpannerStore;
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });
@@ -436,7 +437,7 @@ export class SpannerStore implements GraphStore {
    * minutes); `spannercg init --backend spanner` owns the UX for that.
    */
   static async create(opts: SpannerStoreOptions): Promise<SpannerStore> {
-    if (opts.backend === 'postgres') throw new Error('PostgreSQL graph store adapter not yet wired (Phase 1B).');
+    if (opts.backend === 'postgres') return (await createPostgresGraphStore(opts)) as unknown as SpannerStore;
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(opts);
     const client = createSpannerClient(profile, { mod });

@@ -446,17 +446,24 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
     // 2. Zero-GCP-egress verification under preloaded `egress-guard.cjs` + non-existent ADC
     const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     process.env.GOOGLE_APPLICATION_CREDENTIALS = '/nonexistent/spannercg-pg-no-adc.json';
+    const seamSchema = `${graphSchema}-seam`;
     try {
       const stubCfg = {
         backend: 'postgres' as const,
         instance: 'postgres',
-        database: graphSchema,
+        database: seamSchema,
         postgresUrl: pgEnv.appUrl,
       };
-      expect(() => SpannerStore.open(stubCfg)).toThrow(/PostgreSQL graph store adapter not yet wired/);
-      await expect(SpannerStore.create(stubCfg)).rejects.toThrow(
-        /PostgreSQL graph store adapter not yet wired/
-      );
+      const pgGraph = await SpannerStore.create(stubCfg);
+      try {
+        expect(await pgGraph.getMetadata('schema_version')).toBeNull();
+        const reopened = SpannerStore.open(stubCfg);
+        expect(await reopened.getNodeAndEdgeCount()).toEqual({ nodes: 0, edges: 0 });
+        await reopened.close();
+        await pgGraph.dropDatabase();
+      } finally {
+        await pgGraph.close();
+      }
       expect(() => RegistryStore.open(stubCfg)).toThrow(
         /PostgreSQL registry store adapter not yet wired/
       );
