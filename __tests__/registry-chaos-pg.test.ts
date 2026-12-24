@@ -234,9 +234,9 @@ async function assertRoundConverged(round: number, seed: number): Promise<void> 
       const localCnt = (t: string) =>
         Number((localDb.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
       expectedFiles = localCnt('files');
-      expect(counts.nodes, `round ${round}: nodes count`).toBe(localCnt('nodes'));
-      expect(counts.edges, `round ${round}: edges count`).toBe(localCnt('edges'));
-      expect(remoteUnresolved, `round ${round}: unresolved_refs count`).toBe(
+      expect(counts.nodes, `seed=${seed} round=${round}: nodes count`).toBe(localCnt('nodes'));
+      expect(counts.edges, `seed=${seed} round=${round}: edges count`).toBe(localCnt('edges'));
+      expect(remoteUnresolved, `seed=${seed} round=${round}: unresolved_refs count`).toBe(
         localCnt('unresolved_refs')
       );
 
@@ -254,26 +254,29 @@ async function assertRoundConverged(round: number, seed: number): Promise<void> 
           )
           .all() as Array<Record<string, unknown>>
       ).map((r) => JSON.stringify(r));
-      expect(pgDump.nodes, `round ${round}: natural-key nodes`).toEqual(localNodes);
-      expect(pgDump.edges, `round ${round}: natural-key edges`).toEqual(localEdges);
+      expect(pgDump.nodes, `seed=${seed} round=${round}: natural-key nodes`).toEqual(localNodes);
+      expect(pgDump.edges, `seed=${seed} round=${round}: natural-key edges`).toEqual(localEdges);
     } finally {
       localDb.close();
     }
 
     const receipts = await reg.getRegistryFiles(REPO);
-    expect(receipts.size, `round ${round}: receipt count`).toBe(expectedFiles);
+    expect(receipts.size, `seed=${seed} round=${round}: receipt count`).toBe(expectedFiles);
     for (const [, fp] of receipts) {
-      expect(fp, `round ${round}: zero pending sentinel receipts`).not.toBe(
+      expect(fp, `seed=${seed} round=${round}: zero pending sentinel receipts`).not.toBe(
         PENDING_RECEIPT_FINGERPRINT
       );
     }
 
     const repoRow = await reg.getRepo(REPO);
-    expect(repoRow, `round ${round}: repo registered`).not.toBeNull();
-    expect(repoRow!.active_job_id, `round ${round}: no lingering active_job_id`).toBeNull();
+    expect(repoRow, `seed=${seed} round=${round}: repo registered`).not.toBeNull();
+    expect(
+      repoRow!.active_job_id,
+      `seed=${seed} round=${round}: no lingering active_job_id`
+    ).toBeNull();
 
     const latestJobs = await reg.listRecentJobs(REPO, 1);
-    expect(latestJobs[0]?.state, `round ${round}: latest job DONE`).toBe('DONE');
+    expect(latestJobs[0]?.state, `seed=${seed} round=${round}: latest job DONE`).toBe('DONE');
 
     await sampledRowOracle({
       localDbPath: path.join(dir, '.spannercg', 'spannercg.db'),
@@ -285,7 +288,7 @@ async function assertRoundConverged(round: number, seed: number): Promise<void> 
       seed: (seed + round) >>> 0,
     });
 
-    expect(fs.existsSync(egressLog), `round ${round}: zero GCP egress`).toBe(false);
+    expect(fs.existsSync(egressLog), `seed=${seed} round=${round}: zero GCP egress`).toBe(false);
   } finally {
     await g.close().catch(() => undefined);
     await reg.close().catch(() => undefined);
@@ -356,12 +359,14 @@ describe.runIf(PG_ENABLED && RUNS > 0)(
       await pgEnv.stop();
     }, 120_000);
 
+    const SEED = Number(
+      process.env.SPANNERCG_CHAOS_SEED ?? Math.floor(Math.random() * 2 ** 31)
+    );
+
     it(
-      `survives ${RUNS} seeded rounds`,
+      `survives ${RUNS} seeded rounds (seed=${SEED})`,
       async () => {
-        const seed = Number(
-          process.env.SPANNERCG_CHAOS_SEED ?? Math.floor(Math.random() * 2 ** 31)
-        );
+        const seed = SEED;
         // eslint-disable-next-line no-console
         console.log(`chaos seed: ${seed} (replay with SPANNERCG_CHAOS_SEED=${seed})`);
         const rand = rng(seed);
@@ -369,25 +374,32 @@ describe.runIf(PG_ENABLED && RUNS > 0)(
         for (let round = 0; round < RUNS; round++) {
           const mutDesc = applySeededMutation(rand, round);
           const point = POINTS[Math.floor(rand() * POINTS.length)]!;
-          const crashed = await run({ SPANNERCG_TEST_CRASH_AT: point });
-          // 43 = injected crash; 0 = point wasn't reached (e.g. graph-slab:2 on a 1-file diff)
-          expect(
-            [0, 43],
-            `round ${round} (${mutDesc}) point ${point}:\n${crashed.out}`
-          ).toContain(crashed.code);
+          const ctxLabel = `seed=${seed} round=${round} (${mutDesc}) point=${point}`;
+          try {
+            const crashed = await run({ SPANNERCG_TEST_CRASH_AT: point });
+            // 43 = injected crash; 0 = point wasn't reached (e.g. graph-slab:2 on a 1-file diff)
+            expect([0, 43], `${ctxLabel}:\n${crashed.out}`).toContain(crashed.code);
 
-          if (crashed.code === 43) {
-            // Let the crashed writer's claim go stale on PostgreSQL's server clock.
-            await new Promise((r) => setTimeout(r, TTL_MS + 700));
+            if (crashed.code === 43) {
+              // Let the crashed writer's claim go stale on PostgreSQL's server clock.
+              await new Promise((r) => setTimeout(r, TTL_MS + 700));
+            }
+
+            const heal = await run();
+            expect(heal.code, `${ctxLabel} heal:\n${heal.out}`).toBe(0);
+            const again = await run();
+            expect(again.code, `${ctxLabel} again:\n${again.out}`).toBe(0);
+            expect(again.out, `${ctxLabel} idempotent output`).toMatch(
+              /already up to date|pushed 0|unchanged\)/
+            );
+
+            await assertRoundConverged(round, seed);
+          } catch (err) {
+            if (err instanceof Error && !err.message.includes(`seed=${seed}`)) {
+              err.message = `[replay: SPANNERCG_CHAOS_SEED=${seed} round=${round}/${RUNS} mut=${mutDesc} point=${point}] ${err.message}`;
+            }
+            throw err;
           }
-
-          const heal = await run();
-          expect(heal.code, `round ${round} (${mutDesc}) heal:\n${heal.out}`).toBe(0);
-          const again = await run();
-          expect(again.code, `round ${round} (${mutDesc}) again:\n${again.out}`).toBe(0);
-          expect(again.out).toMatch(/already up to date|pushed 0|unchanged\)/);
-
-          await assertRoundConverged(round, seed);
         }
       },
       Math.max(180_000, RUNS * 60_000)

@@ -43,9 +43,45 @@ if (
   );
 }
 
+const EXPECTED_MIN_CHAOS_ROUNDS = 10;
+
+const byBase = new Map(
+  (report.testResults || []).map((r) => [path.basename(r.name), r])
+);
+
 if (mode === 'chaos') {
+  const chaosRes = byBase.get('registry-chaos-pg.test.ts');
+  if (!chaosRes) {
+    throw new Error(
+      `Missing expected PostgreSQL chaos suite in ${reportPath}: registry-chaos-pg.test.ts`
+    );
+  }
+  const chaosAssertions = chaosRes.assertionResults || [];
+  if (
+    chaosRes.status !== 'passed' ||
+    chaosAssertions.length < 1 ||
+    !chaosAssertions.every((a) => a.status === 'passed')
+  ) {
+    throw new Error(
+      `Per-file PostgreSQL chaos gate failed for registry-chaos-pg.test.ts: status=${chaosRes.status}, assertions=${chaosAssertions.length}`
+    );
+  }
+  let verifiedRounds = 0;
+  for (const a of chaosAssertions) {
+    const label = `${a.title || ''} ${a.fullName || ''}`;
+    const m = /survives (\d+) seeded rounds/.exec(label);
+    if (m) {
+      verifiedRounds = Number(m[1]);
+      break;
+    }
+  }
+  if (!Number.isInteger(verifiedRounds) || verifiedRounds < EXPECTED_MIN_CHAOS_ROUNDS) {
+    throw new Error(
+      `PostgreSQL chaos soak requires >= ${EXPECTED_MIN_CHAOS_ROUNDS} seeded rounds (found ${verifiedRounds})`
+    );
+  }
   console.log(
-    `PostgreSQL chaos soak passed (${report.numPassedTests} assertions, 0 pending/todo).`
+    `PostgreSQL chaos soak passed (${verifiedRounds} rounds, ${report.numPassedTests} assertions, 0 pending/todo).`
   );
   process.exit(0);
 }
@@ -60,10 +96,6 @@ if (expectedFiles.length < EXPECTED_MIN_PG_SUITES) {
     `Expected >= ${EXPECTED_MIN_PG_SUITES} deterministic *-pg.test.ts files, found ${expectedFiles.length}`
   );
 }
-
-const byBase = new Map(
-  (report.testResults || []).map((r) => [path.basename(r.name), r])
-);
 
 for (const file of expectedFiles) {
   const res = byBase.get(file);

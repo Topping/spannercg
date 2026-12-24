@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, 'sync/**']
   pull_request:
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -172,3 +174,88 @@ jobs:
         run: |
           docker logs cg-pg18 > pg18.log 2>&1 || true
           docker logs cg-pgbouncer > pgbouncer.log 2>&1 || true
+
+  postgres-chaos-soak:
+    name: Nightly & Manual Seeded Chaos Soak (${{ matrix.label }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 'PG 18'
+            pg_tag: '18-alpine'
+            pooler: 'false'
+          - label: 'PG 19'
+            pg_tag: '19-alpine'
+            pooler: 'false'
+          - label: 'PgBouncer Transaction Mode + PG 18'
+            pg_tag: '18-alpine'
+            pooler: 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start PostgreSQL (${{ matrix.pg_tag }}) and optional transaction-mode PgBouncer
+        run: |
+          docker run -d --name cg-chaos-pg --network host \
+            -e POSTGRES_USER=cg_admin \
+            -e POSTGRES_PASSWORD=cg_admin_password \
+            -e POSTGRES_DB=spannercg \
+            postgres:${{ matrix.pg_tag }} -p 5433
+          for i in $(seq 1 30); do
+            if docker exec cg-chaos-pg pg_isready -U cg_admin -d spannercg -p 5433 >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec cg-chaos-pg psql -U cg_admin -d spannercg -p 5433 \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" \
+            -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC;" \
+            -c "CREATE ROLE cg_app LOGIN PASSWORD 'cg_pool_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;" \
+            -c "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE spannercg TO cg_app;"
+          if [ "${{ matrix.pooler }}" = "true" ]; then
+            docker run -d --name cg-chaos-pgbouncer --network host \
+              -e DATABASE_URL="postgres://cg_app:cg_pool_password@127.0.0.1:5433/spannercg" \
+              -e LISTEN_ADDR=127.0.0.1 \
+              -e LISTEN_PORT=6432 \
+              -e POOL_MODE=transaction \
+              -e AUTH_TYPE=scram-sha-256 \
+              -e MAX_CLIENT_CONN=100 \
+              -e DEFAULT_POOL_SIZE=4 \
+              edoburu/pgbouncer:v1.24.1-p0
+            for i in $(seq 1 20); do
+              if PGPASSWORD=cg_pool_password psql -h 127.0.0.1 -p 6432 -U cg_app -d spannercg -c "SELECT 1" >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+      - name: Run 15-round seeded PostgreSQL chaos soak + anti-skip pg-gate
+        env:
+          SPANNERCG_POSTGRES_URL: ${{ matrix.pooler == 'true' && 'postgresql://cg_app:cg_pool_password@127.0.0.1:6432/spannercg' || 'postgresql://cg_admin:cg_admin_password@127.0.0.1:5433/spannercg' }}
+          SPANNERCG_PG_REQUIRED: '1'
+          SPANNERCG_CHAOS_RUNS: '15'
+          GOOGLE_APPLICATION_CREDENTIALS: /nonexistent/spannercg-pg-no-adc.json
+        run: npm run test:pg:chaos
+
+      - name: Upload pg-chaos-results.json diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-chaos-diagnostics-${{ matrix.pg_tag }}-pooler-${{ matrix.pooler }}
+          path: pg-chaos-results.json
+          if-no-files-found: ignore

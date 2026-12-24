@@ -126,6 +126,9 @@ function runQuietVitest(label, vitestArgs, opts = {}) {
     ? path.resolve(ROOT, explicitJsonArg)
     : opts.jsonOutputFile ||
       path.join(os.tmpdir(), `spannercg-vitest-${process.pid}-${Date.now()}.json`);
+  // Unlink any pre-existing report file before running Vitest so stale JSON from an
+  // earlier run can never be consumed by downstream gates if Vitest crashes early.
+  fs.rmSync(jsonPath, { force: true });
   const logFile = opts.logFile || path.join(os.tmpdir(), `spannercg-${label.replace(/[^a-z0-9]+/gi, '-')}.log`);
 
   const args = [

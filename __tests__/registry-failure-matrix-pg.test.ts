@@ -196,12 +196,27 @@ function spawnCli(
 }
 
 function clearHold(): void {
+  if (!dir) return;
   for (const f of ['.cg-hold-reached', '.cg-hold-release']) {
     try {
       fs.rmSync(path.join(dir, f));
     } catch {
       /* absent */
     }
+  }
+}
+
+function reapChildIfAlive(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill('SIGCONT');
+  } catch {
+    /* already exited */
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* already exited */
   }
 }
 
@@ -398,7 +413,7 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
-  clearHold();
+  if (dir) clearHold();
   await oraclePool?.end().catch(() => undefined);
   oraclePool = null;
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -663,15 +678,20 @@ describePg('failure-domain matrix (real process kills & zombie fencing, live Pos
     clearHold();
     touchRepoFile('m1.ts', 'f6-graph');
     const a = spawnCli({ SPANNERCG_TEST_HOLD_AT: 'graph-slab' });
-    await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
-    a.child.kill('SIGSTOP'); // freeze worker + heartbeat timer
-    await sleep(TTL_MS + 1_200); // heartbeat expires on server clock
-    const b = await runCli(); // successor takes over, heals, and commits DONE
-    expect(b.code, b.out).toBe(0);
-    a.child.kill('SIGCONT'); // thaw zombie
-    fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
-    const ra = await a.done;
-    expect(ra.out).toMatch(/fenced|taken over|self-fence|backed off safely/);
+    try {
+      await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
+      a.child.kill('SIGSTOP'); // freeze worker + heartbeat timer
+      await sleep(TTL_MS + 1_200); // heartbeat expires on server clock
+      const b = await runCli(); // successor takes over, heals, and commits DONE
+      expect(b.code, b.out).toBe(0);
+      a.child.kill('SIGCONT'); // thaw zombie
+      fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
+      const ra = await a.done;
+      expect(ra.out).toMatch(/fenced|taken over|self-fence|backed off safely/);
+    } finally {
+      reapChildIfAlive(a.child);
+      clearHold();
+    }
     const graphStageJobs = await regQuery<{ state: string }>(
       (qReg) =>
         `SELECT state
@@ -682,22 +702,26 @@ describePg('failure-domain matrix (real process kills & zombie fencing, live Pos
       [REPO]
     );
     expect(graphStageJobs.map((j) => j.state).sort()).toEqual(['ABANDONED', 'DONE']);
-    clearHold();
     await convergedOracle();
 
     // Stage 2: Zombie frozen mid-PUSH_REGISTRY (`registry-request`)
     touchRepoFile('m0.ts', 'f6-reg');
     touchRepoFile('m2.ts', 'f6-reg');
     const aReg = spawnCli({ SPANNERCG_TEST_HOLD_AT: 'registry-request' });
-    await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
-    aReg.child.kill('SIGSTOP');
-    await sleep(TTL_MS + 1_200);
-    const bReg = await runCli();
-    expect(bReg.code, bReg.out).toBe(0);
-    aReg.child.kill('SIGCONT');
-    fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
-    const raReg = await aReg.done;
-    expect(raReg.out).toMatch(/fenced|taken over|self-fence|backed off safely/);
+    try {
+      await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
+      aReg.child.kill('SIGSTOP');
+      await sleep(TTL_MS + 1_200);
+      const bReg = await runCli();
+      expect(bReg.code, bReg.out).toBe(0);
+      aReg.child.kill('SIGCONT');
+      fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
+      const raReg = await aReg.done;
+      expect(raReg.out).toMatch(/fenced|taken over|self-fence|backed off safely/);
+    } finally {
+      reapChildIfAlive(aReg.child);
+      clearHold();
+    }
     const regStageJobs = await regQuery<{ state: string }>(
       (qReg) =>
         `SELECT state
@@ -708,7 +732,6 @@ describePg('failure-domain matrix (real process kills & zombie fencing, live Pos
       [REPO]
     );
     expect(regStageJobs.map((j) => j.state).sort()).toEqual(['ABANDONED', 'DONE']);
-    clearHold();
     await convergedOracle();
   }, 120_000);
 
@@ -716,13 +739,17 @@ describePg('failure-domain matrix (real process kills & zombie fencing, live Pos
     clearHold();
     touchRepoFile('m2.ts', 'f7');
     const a = spawnCli({ SPANNERCG_TEST_HOLD_AT: 'after-plan' });
-    await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
-    const b = await runCli();
-    expect(b.out).toMatch(/already running/);
-    fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
-    const ra = await a.done;
-    expect(ra.code, ra.out).toBe(0);
-    clearHold();
+    try {
+      await waitForFile(path.join(dir, '.cg-hold-reached'), 30_000);
+      const b = await runCli();
+      expect(b.out).toMatch(/already running/);
+      fs.writeFileSync(path.join(dir, '.cg-hold-release'), '1');
+      const ra = await a.done;
+      expect(ra.code, ra.out).toBe(0);
+    } finally {
+      reapChildIfAlive(a.child);
+      clearHold();
+    }
     await convergedOracle();
   }, 120_000);
 
@@ -845,10 +872,17 @@ describePg('failure-domain matrix (real process kills & zombie fencing, live Pos
 
       const acked = await runCli({}, ['sync', '--no-scip-guard']);
       expect(acked.code, acked.out).toBe(0);
+
+      // Verify `sync --no-scip-guard` genuinely re-pushed m0.ts and cleared its remote `deadbeef` stamp.
+      const afterAckM0 = await graphQuery<{ scip_doc_hash: string | null }>(
+        (qGraph) => `SELECT scip_doc_hash FROM ${qGraph}.files WHERE path = 'm0.ts'`
+      );
+      expect(afterAckM0[0]?.scip_doc_hash ?? null).toBeNull();
     } finally {
+      // Reset ONLY m1.ts's synthetic local/remote stamp so convergedOracle also verifies m0.ts stayed clean.
       setLocalStamp('m1.ts', null);
       await graphQuery(
-        (qGraph) => `UPDATE ${qGraph}.files SET scip_doc_hash = NULL WHERE path IN ('m0.ts', 'm1.ts')`
+        (qGraph) => `UPDATE ${qGraph}.files SET scip_doc_hash = NULL WHERE path = 'm1.ts'`
       ).catch(() => undefined);
     }
     await convergedOracle();
