@@ -133,6 +133,7 @@ const ENV_KEYS = [
   'SPANNERCG_SPANNER_INSTANCE',
   'SPANNERCG_SPANNER_DATABASE',
   'SPANNERCG_SPANNER_PROJECT',
+  'SPANNERCG_NO_UPDATE_CHECK',
   'XDG_CONFIG_HOME',
   'APPDATA',
 ] as const;
@@ -173,6 +174,7 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
     return {
       GOOGLE_APPLICATION_CREDENTIALS: '/nonexistent/spannercg-pg-no-adc.json',
       SPANNERCG_TELEMETRY: '0',
+      SPANNERCG_NO_UPDATE_CHECK: '1',
       ...(isLoopback(pgEnv.host)
         ? {
             NODE_OPTIONS: `${existingNodeOpts}--require ${EGRESS_GUARD}`,
@@ -212,6 +214,7 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
     egressLog = path.join(configHome, 'egress-violations.jsonl');
     process.env.XDG_CONFIG_HOME = configHome;
     process.env.APPDATA = configHome;
+    process.env.SPANNERCG_NO_UPDATE_CHECK = '1';
     __clearAttachCachesForTests();
 
     const reg = await RegistryStore.create(regCfg(REG_DB));

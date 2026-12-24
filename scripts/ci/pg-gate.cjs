@@ -14,11 +14,11 @@
 const fs = require('fs');
 const path = require('path');
 
-// Phase 2B floor: 18 (12 Phase 0..2A suites + `cli-cross-repo-pg.test.ts`, `cross-repo-mcp-pg.test.ts`,
-// `cross-repo-failures-pg.test.ts`, `multi-repo-explore-pg.test.ts`, `postgres-sharded-push-pg.test.ts`,
-// `postgres-edge-cases-pg.test.ts`).
-// Ratchet upward in Phase 2 and Phase 3 as `*-pg.test.ts` suites land.
-const EXPECTED_MIN_PG_SUITES = 18;
+// Phase 2C floor: 21 deterministic suites (18 Phase 0..2B suites + `registry-job-lifecycle-pg.test.ts`,
+// `registry-drift-chain-pg.test.ts`, `registry-failure-matrix-pg.test.ts`; plus `registry-chaos-pg.test.ts`
+// verified via `mode === 'chaos'` / `npm run test:pg:chaos` = 22 total `*-pg.test.ts` suites).
+// Ratchet upward in Phase 3 as the remaining `*-pg.test.ts` suites land.
+const EXPECTED_MIN_PG_SUITES = 21;
 
 const reportPath = process.argv[2] || 'pg-results.json';
 const mode = process.argv[3] || 'deterministic';

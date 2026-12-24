@@ -96,6 +96,7 @@ function childGuardEnv(): NodeJS.ProcessEnv {
   return {
     GOOGLE_APPLICATION_CREDENTIALS: '/nonexistent/spannercg-pg-no-adc.json',
     SPANNERCG_TELEMETRY: '0',
+    SPANNERCG_NO_UPDATE_CHECK: '1',
     ...(isLoopback(pgEnv.host)
       ? {
           NODE_OPTIONS: `${existingNodeOpts}--require ${EGRESS_GUARD}`,

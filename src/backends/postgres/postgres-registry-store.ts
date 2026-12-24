@@ -766,13 +766,16 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     const rawFailAfter = process.env.SPANNERCG_TEST_REGISTRY_FAIL_AFTER;
     const failAfter =
       rawFailAfter !== undefined && rawFailAfter.trim() !== '' ? Number(rawFailAfter) : null;
-    const concurrency =
-      failAfter !== null && Number.isFinite(failAfter)
-        ? 1
-        : Math.max(
-            1,
-            Math.trunc(Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 6) || 6)
-          );
+    const sequentialSeam =
+      (failAfter !== null && Number.isFinite(failAfter)) ||
+      /^registry-request(?::|$)/.test(process.env.SPANNERCG_TEST_CRASH_AT ?? '') ||
+      process.env.SPANNERCG_TEST_HOLD_AT === 'registry-request';
+    const concurrency = sequentialSeam
+      ? 1
+      : Math.max(
+          1,
+          Math.trunc(Number(process.env.SPANNERCG_REGISTRY_CONCURRENCY ?? 6) || 6)
+        );
 
     let nextIdx = 0;
     const worker = async (): Promise<void> => {

@@ -112,9 +112,20 @@ function formatVitestFailures(jsonPath, rawOutput, logFile) {
 }
 
 function runQuietVitest(label, vitestArgs, opts = {}) {
-  const jsonPath =
-    opts.jsonOutputFile ||
-    path.join(os.tmpdir(), `spannercg-vitest-${process.pid}-${Date.now()}.json`);
+  let explicitJsonArg = null;
+  const filteredArgs = [];
+  for (const arg of vitestArgs) {
+    if (arg.startsWith('--outputFile.json=')) {
+      explicitJsonArg = arg.slice('--outputFile.json='.length);
+    } else {
+      filteredArgs.push(arg);
+    }
+  }
+  const keepJson = Boolean(opts.keepJson || explicitJsonArg);
+  const jsonPath = explicitJsonArg
+    ? path.resolve(ROOT, explicitJsonArg)
+    : opts.jsonOutputFile ||
+      path.join(os.tmpdir(), `spannercg-vitest-${process.pid}-${Date.now()}.json`);
   const logFile = opts.logFile || path.join(os.tmpdir(), `spannercg-${label.replace(/[^a-z0-9]+/gi, '-')}.log`);
 
   const args = [
@@ -125,7 +136,7 @@ function runQuietVitest(label, vitestArgs, opts = {}) {
     '--reporter=default',
     '--reporter=json',
     `--outputFile.json=${jsonPath}`,
-    ...vitestArgs,
+    ...filteredArgs,
   ];
 
   const res = runStep(process.execPath, args, { env: opts.env, logFile });
@@ -133,7 +144,7 @@ function runQuietVitest(label, vitestArgs, opts = {}) {
   if (res.status !== 0) {
     console.error(`[${label}] FAIL (${res.elapsed}s)`);
     console.error(formatVitestFailures(jsonPath, res.combined, logFile));
-    if (!opts.keepJson && fs.existsSync(jsonPath)) {
+    if (!keepJson && fs.existsSync(jsonPath)) {
       fs.rmSync(jsonPath, { force: true });
     }
     process.exit(res.status);
@@ -156,7 +167,7 @@ function runQuietVitest(label, vitestArgs, opts = {}) {
     } catch {
       /* keep elapsed summary */
     }
-    if (!opts.keepJson) {
+    if (!keepJson) {
       fs.rmSync(jsonPath, { force: true });
     }
   }
