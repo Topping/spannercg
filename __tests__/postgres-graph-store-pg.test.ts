@@ -29,6 +29,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import CodeGraph from '../src/index';
+import { comparePgCCollation } from '../src/backends/postgres/postgres-graph-store';
 import { closeAllPostgresPools, getActivePostgresPoolCount } from '../src/backends/postgres/pg-pool';
 import { compareEdgesCanonical } from '../src/db/driver';
 import { QueryBuilder } from '../src/db/queries';
@@ -89,17 +90,21 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
     await closeAllPostgresPools();
   });
 
-  it('serializes concurrent Promise.all SpannerStore.create calls on the same schema without catalog races and survives non-superuser pg_trgm SAVEPOINT rollback', async () => {
+  it('serializes concurrent Promise.all SpannerStore.create calls on the same schema without catalog races, survives non-superuser pg_trgm SAVEPOINT rollback, and creates idx_nodes_name_trgm when pg_trgm is installed', async () => {
     const cfg = pgCfg('ddl-race');
 
-    // When we hold admin privileges (ephemeral pg_ctl / standard CI container),
-    // temporarily drop `pg_trgm` so non-superuser `appUrl` genuinely hits `42501`
-    // on `CREATE EXTENSION IF NOT EXISTS pg_trgm` inside `SAVEPOINT sp_trgm`!
+    // Only in isolated ephemeral pg_ctl mode, temporarily drop `pg_trgm` (without
+    // CASCADE) so non-superuser `appUrl` genuinely hits `42501` on
+    // `CREATE EXTENSION IF NOT EXISTS pg_trgm` inside `SAVEPOINT sp_trgm`.
     let droppedTrgm = false;
-    if (pgEnv.canManageRoles && pgEnv.adminUrl !== pgEnv.appUrl) {
+    if (
+      pgEnv.mode === 'ephemeral' &&
+      pgEnv.canManageRoles &&
+      pgEnv.adminUrl !== pgEnv.appUrl
+    ) {
       const adminPool = createScopedPgPool(pgEnv.adminUrl, { max: 1 });
       try {
-        await adminPool.query('DROP EXTENSION IF EXISTS pg_trgm CASCADE');
+        await adminPool.query('DROP EXTENSION IF EXISTS pg_trgm');
         droppedTrgm = true;
       } finally {
         await adminPool.end();
@@ -128,6 +133,27 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
           await adminPool.end();
         }
       }
+    }
+
+    // With `pg_trgm` available, creating a graph schema also provisions `idx_nodes_name_trgm`!
+    const trgmCfg = pgCfg('trgm-idx');
+    const trgmStore = await SpannerStore.create(trgmCfg);
+    const checkPool = createScopedPgPool(pgEnv.appUrl, { max: 1 });
+    try {
+      const extRes = await checkPool.query<{ one: number }>(
+        "SELECT 1 AS one FROM pg_extension WHERE extname = 'pg_trgm' LIMIT 1"
+      );
+      if (extRes.rows.length > 0) {
+        const idxRes = await checkPool.query<{ indexname: string }>(
+          `SELECT indexname FROM pg_indexes
+           WHERE schemaname = $1 AND tablename = 'nodes' AND indexname = 'idx_nodes_name_trgm'`,
+          [trgmCfg.database]
+        );
+        expect(idxRes.rows.map((r) => r.indexname)).toEqual(['idx_nodes_name_trgm']);
+      }
+    } finally {
+      await checkPool.end();
+      await trgmStore.close();
     }
   });
 
@@ -297,7 +323,8 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       expect(await store.hasAnyGraphRows()).toBe(true);
       expect(await store.scipCoverageExists()).toBe(true);
       expect(await store.getNodeAndEdgeCount()).toEqual({ nodes: 3, edges: 2 });
-      expect(await store.getUnresolvedReferencesCount()).toBe(2);
+      // Per-call `refTupleCounts` assigns dupOrdinal 0..3 across the 4 duplicate ref occurrences (matching SpannerStore)
+      expect(await store.getUnresolvedReferencesCount()).toBe(4);
 
       // Verify NUL byte stripping & exact runtime types on Node
       const gotAlpha = await store.getNodeById('fn:alpha');
@@ -376,6 +403,86 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       expect([...contents.entries()]).toEqual([
         ['src/alpha.ts', 'export function alphaClean() {}'],
       ]);
+
+      // FK violation (23503) on `file_contents` MUST NOT be swallowed (only 42P01 undefined_table degrades)!
+      await expect(
+        store.putFileContents([
+          { path: 'src/unindexed-orphan.ts', content: 'orphan', contentHash: 'h_orphan' },
+        ])
+      ).rejects.toMatchObject({ code: '23503' });
+
+      // Missing schema/table (42P01) on `file_contents` degrades cleanly on both read and write
+      const uncreatedStore = SpannerStore.open(pgCfg('uncreated-fc'));
+      try {
+        expect((await uncreatedStore.getFileContents(['src/a.ts'])).size).toBe(0);
+        await expect(
+          uncreatedStore.putFileContents([{ path: 'src/a.ts', content: 'x', contentHash: 'hx' }])
+        ).resolves.toBeUndefined();
+      } finally {
+        await uncreatedStore.close();
+      }
+
+      // Byte-budget chunk splitting (`SPANNERCG_PG_UNNEST_MAX_BYTES`) + concurrent overlapping-vocabulary writes
+      const savedBudget = process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
+      process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = '2048';
+      try {
+        // Concurrent Promise.all workers writing reversed overlapping segment vocabularies (deadlock-free!)
+        const sharedTokens = ['Payment', 'Gateway', 'Settlement', 'Ledger', 'Processor', 'Audit'];
+        await Promise.all(
+          Array.from({ length: 8 }, (_, w) => {
+            const ordered = w % 2 === 0 ? sharedTokens : [...sharedTokens].reverse();
+            const fPath = `src/conc_${w}.ts`;
+            const wNodes: Node[] = ordered.map((tok, ti) => ({
+              id: `conc:${w}:${ti}`,
+              kind: 'class',
+              name: `${tok}SharedHandler`,
+              qualifiedName: `${fPath}::${tok}SharedHandler`,
+              filePath: fPath,
+              language: 'typescript',
+              startLine: ti * 10 + 1,
+              endLine: ti * 10 + 5,
+              startColumn: 0,
+              endColumn: 1,
+              docstring: 'D'.repeat(900), // forces multiple <=2048B node chunks per worker
+              updatedAt: 1700001000 + w,
+            }));
+            return store.storeFileBundles([
+              {
+                file: {
+                  path: fPath,
+                  contentHash: `h_conc_${w}`,
+                  language: 'typescript',
+                  size: 1024,
+                  modifiedAt: 1,
+                  indexedAt: 2,
+                  nodeCount: wNodes.length,
+                },
+                nodes: wNodes,
+                edges: [],
+                refs: [],
+              },
+            ]);
+          })
+        );
+
+        // Multi-chunk putFileContents including a single >2048B oversized body in its own 1-row chunk
+        const bigBody = `// ${'X'.repeat(3500)}`;
+        await store.putFileContents(
+          Array.from({ length: 8 }, (_, w) => ({
+            path: `src/conc_${w}.ts`,
+            content: w === 3 ? bigBody : `export const worker = ${w}; // ${'Y'.repeat(700)}`,
+            contentHash: `h_conc_${w}`,
+          }))
+        );
+        const concBodies = await store.getFileContents(['src/conc_0.ts', 'src/conc_3.ts', 'src/conc_7.ts']);
+        expect(concBodies.get('src/conc_3.ts')).toBe(bigBody);
+        expect(concBodies.get('src/conc_7.ts')).toContain('export const worker = 7;');
+
+        await store.deleteFiles(Array.from({ length: 8 }, (_, w) => `src/conc_${w}.ts`));
+      } finally {
+        if (savedBudget === undefined) delete process.env.SPANNERCG_PG_UNNEST_MAX_BYTES;
+        else process.env.SPANNERCG_PG_UNNEST_MAX_BYTES = savedBudget;
+      }
 
       // filterPathsWithRemoteNodes identifies only files holding remote nodes
       expect(
@@ -565,6 +672,76 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       // findEdgesBetweenNodes
       const between = await store.findEdgesBetweenNodes(['hub', 'type:Alpha'], ['calls']);
       expect(between).toHaveLength(7);
+
+      // 4. Multi-anchor canonical ordering with punctuation & non-ASCII UTF-8 endpoint IDs
+      const punctTargets = [
+        'sym~tilde',
+        'sym漢Cjk',
+        'syméUtf8',
+        'symaLower',
+        'sym_under',
+        'symUpper',
+        'sym:colon',
+        'sym0digit',
+        'sym/slash',
+        'sym-dash',
+      ];
+      const multiAnchors = ['hub_under', 'hub:colon', 'hub-dash'];
+      const punctNodes: Node[] = [
+        ...multiAnchors.map((id, i) => mkNode(id, `anchor_${i}`, 100 + i)),
+        ...punctTargets.map((id, i) => mkNode(id, `target_${i}`, 200 + i)),
+      ];
+      const punctEdges: Edge[] = [];
+      for (const anchor of multiAnchors) {
+        for (const tgt of punctTargets) {
+          punctEdges.push({ source: anchor, target: tgt, kind: 'references', line: 5, column: 1 });
+          punctEdges.push({ source: anchor, target: tgt, kind: 'calls', line: 12, column: 1 });
+          punctEdges.push({ source: anchor, target: tgt, kind: 'calls' });
+          punctEdges.push({ source: tgt, target: anchor, kind: 'calls', line: 3, column: 2 });
+        }
+      }
+
+      await store.storeFileBundles([
+        {
+          file: {
+            path: 'src/ord-multi.ts',
+            contentHash: 'h_ord_multi',
+            language: 'typescript',
+            size: 200,
+            modifiedAt: 2,
+            indexedAt: 2,
+            nodeCount: punctNodes.length,
+          },
+          nodes: punctNodes,
+          edges: punctEdges,
+          refs: [],
+        },
+      ]);
+
+      const expectedSortedAnchors = [...multiAnchors].sort(comparePgCCollation);
+      const multiOut = await store.getEdgesForNodes(multiAnchors, 'outgoing');
+      const seenOutAnchors = [...new Set(multiOut.map((e) => e.source))];
+      expect(seenOutAnchors).toEqual(expectedSortedAnchors);
+      for (const anchor of expectedSortedAnchors) {
+        const slice = multiOut.filter((e) => e.source === anchor);
+        const expectedSlice = [...slice].sort((a, b) => compareEdgesCanonical(a, b, 'target'));
+        expect(slice).toEqual(expectedSlice);
+      }
+
+      const multiInc = await store.getEdgesForNodes(multiAnchors, 'incoming');
+      const seenIncAnchors = [...new Set(multiInc.map((e) => e.target))];
+      expect(seenIncAnchors).toEqual(expectedSortedAnchors);
+      for (const anchor of expectedSortedAnchors) {
+        const slice = multiInc.filter((e) => e.target === anchor);
+        const expectedSlice = [...slice].sort((a, b) => compareEdgesCanonical(a, b, 'source'));
+        expect(slice).toEqual(expectedSlice);
+      }
+
+      const multiBothNeighbors = await store.getEdgesAndNeighbors(multiAnchors, 'both');
+      expect(multiBothNeighbors.edges).toEqual([...multiOut, ...multiInc]);
+      for (const tgt of punctTargets) {
+        expect(multiBothNeighbors.nodes.has(tgt)).toBe(true);
+      }
     } finally {
       await store.close();
     }
@@ -671,9 +848,18 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
         },
         {
           fromNodeId: 'nC',
-          referenceName: 'crate::mod::otherGap',
+          referenceName: 'pkg.otherGap',
           referenceKind: 'calls',
           line: 23,
+          column: 1,
+          filePath: 'src/core.ts',
+          language: 'typescript',
+        },
+        {
+          fromNodeId: 'nC',
+          referenceName: 'crate::mod::rustGap',
+          referenceKind: 'calls',
+          line: 24,
           column: 1,
           filePath: 'src/core.ts',
           language: 'typescript',
@@ -743,8 +929,11 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       expect(synth.map((e) => `${e.sourceName}->${e.targetName}`)).toEqual(
         expect.arrayContaining(['sinkGamma->entryAlpha', 'peerEpsilon->bridgeBeta'])
       );
-      const touched = await store.gqlHeuristicTouchIds(['nA', 'nC', 'nD']);
-      expect([...touched].sort()).toEqual(['nA', 'nC']);
+      // gqlHeuristicTouchIds matches SpannerStore's `CASE WHEN e.id IN (@ids) THEN e.id ELSE e.target END`
+      const touchedFromBoth = await store.gqlHeuristicTouchIds(['nA', 'nC', 'nD']);
+      expect([...touchedFromBoth].sort()).toEqual(['nC']);
+      const touchedTargetOnly = await store.gqlHeuristicTouchIds(['nA', 'nD']);
+      expect([...touchedTargetOnly].sort()).toEqual(['nA']);
 
       const closureOut = await store.gqlDirectedClosureIds('nA', 'outgoing', ['calls'], 5);
       expect(closureOut.sort()).toEqual(['nA', 'nB', 'nC', 'nD']);
@@ -758,6 +947,74 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
         { sink: 'nD', hops: 3, pathIds: ['nA', 'nB', 'nC', 'nD'] },
         { sink: 'nC', hops: 2, pathIds: ['nA', 'nB', 'nC'] },
       ]);
+
+      // Dense 6-layer complete bipartite diamond/hub graph (4^5 = 1,024 simple paths to sink!)
+      // verifying polynomial O(V + E) BFS completion + exact shortest witness reconstruction
+      const diamondNodes: Node[] = [
+        mkNode('d_seed', 'function', 'diamondSeed', 'src/diamond.ts', 1),
+        mkNode('d_sink', 'function', 'diamondSink', 'src/diamond.ts', 200),
+      ];
+      const diamondEdges: Edge[] = [];
+      const LAYERS = 5;
+      const WIDTH = 4;
+      for (let l = 0; l < LAYERS; l++) {
+        for (let w = 0; w < WIDTH; w++) {
+          diamondNodes.push(
+            mkNode(`d_${l}_${w}`, 'function', `layer${l}Node${w}`, 'src/diamond.ts', 10 + l * 10 + w)
+          );
+        }
+      }
+      for (let w = 0; w < WIDTH; w++) {
+        diamondEdges.push({ source: 'd_seed', target: `d_0_${w}`, kind: 'calls', line: 2, column: w });
+        diamondEdges.push({
+          source: `d_${LAYERS - 1}_${w}`,
+          target: 'd_sink',
+          kind: 'calls',
+          line: 190,
+          column: w,
+        });
+      }
+      for (let l = 0; l < LAYERS - 1; l++) {
+        for (let u = 0; u < WIDTH; u++) {
+          for (let v = 0; v < WIDTH; v++) {
+            diamondEdges.push({
+              source: `d_${l}_${u}`,
+              target: `d_${l + 1}_${v}`,
+              kind: 'calls',
+              line: 20 + l * 10 + u,
+              column: v,
+            });
+          }
+        }
+      }
+      await store.storeFileBundles([
+        {
+          file: {
+            path: 'src/diamond.ts',
+            contentHash: 'hdiamond',
+            language: 'typescript',
+            size: 500,
+            modifiedAt: 700,
+            indexedAt: 1100,
+            nodeCount: diamondNodes.length,
+          },
+          nodes: diamondNodes,
+          edges: diamondEdges,
+          refs: [],
+        },
+      ]);
+      const diamondClosure = await store.gqlDirectedClosureIds('d_seed', 'outgoing', ['calls'], 7);
+      expect(diamondClosure).toHaveLength(LAYERS * WIDTH + 1); // 20 intermediate + d_sink
+      expect(diamondClosure).toContain('d_sink');
+      const diamondWitness = await store.gqlFlowWitnesses('d_seed', ['d_sink']);
+      expect(diamondWitness).toEqual([
+        {
+          sink: 'd_sink',
+          hops: 6,
+          pathIds: ['d_seed', 'd_0_0', 'd_1_0', 'd_2_0', 'd_3_0', 'd_4_0', 'd_sink'],
+        },
+      ]);
+      await store.deleteFiles(['src/diamond.ts']);
 
       // 4. Streaming & buffered hydration readers
       const streamedByName: Node[] = [];
@@ -850,26 +1107,36 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       expect(await store.getNamesForSegment('runner', 10)).toContain('FastRunnerEngine');
       expect((await store.getDistinctNodeNames(50, 0)).length).toBe(nodesA.length + nodesB.length);
 
-      // Unresolved refs analytics, keyset pagination, mark-failed & delete
+      // Unresolved refs analytics, keyset pagination, mark-failed (`.` tail split matching SpannerStore) & delete
       expect(await store.getTopUnresolvedRefNames(5)).toEqual([
         { name: 'pkg.missingFn', count: 2 },
-        { name: 'crate::mod::otherGap', count: 1 },
+        { name: 'crate::mod::rustGap', count: 1 },
+        { name: 'pkg.otherGap', count: 1 },
       ]);
-      expect(await store.getUnresolvedDistinctCount()).toBe(2);
+      expect(await store.getUnresolvedDistinctCount()).toBe(3);
 
       const page1 = await store.getUnresolvedRefs(-1, 1);
       expect(page1).toHaveLength(1);
       const page2 = await store.getUnresolvedRefs(page1[0]!.seq, 10, page1[0]!.refId);
-      expect(page2).toHaveLength(2);
+      expect(page2).toHaveLength(3);
 
       await store.markRefsFailedByIds([
         { refId: page2[1]!.refId, referenceName: page2[1]!.referenceName },
+        { refId: page2[2]!.refId, referenceName: page2[2]!.referenceName },
       ]);
-      const failedByTail = await store.getFailedRefsByTails(['otherGap']);
-      expect(failedByTail).toHaveLength(1);
-      expect(failedByTail[0]!.name_tail).toBe('otherGap');
+      const failedByDotTail = await store.getFailedRefsByTails(['otherGap']);
+      expect(failedByDotTail).toHaveLength(1);
+      expect(failedByDotTail[0]!.name_tail).toBe('otherGap');
+      const failedByFullColon = await store.getFailedRefsByTails(['crate::mod::rustGap']);
+      expect(failedByFullColon).toHaveLength(1);
+      expect(failedByFullColon[0]!.name_tail).toBe('crate::mod::rustGap');
 
-      await store.deleteRefsByIds([page1[0]!.refId, page2[0]!.refId, page2[1]!.refId]);
+      await store.deleteRefsByIds([
+        page1[0]!.refId,
+        page2[0]!.refId,
+        page2[1]!.refId,
+        page2[2]!.refId,
+      ]);
       expect(await store.getUnresolvedReferencesCount()).toBe(0);
     } finally {
       await store.close();
@@ -907,14 +1174,17 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
             size: 300,
             modifiedAt: 1,
             indexedAt: 1,
-            nodeCount: 5,
+            nodeCount: 8,
           },
           nodes: [
             mkSym('s1', 'class', 'WorkerService', 'src/worker.ts'),
-            mkSym('s2', 'function', 'snake_case_helper', 'src/worker.ts'),
+            mkSym('s2', 'function', '__snake_case_helper__', 'src/worker.ts'),
             mkSym('s3', 'function', 'calc_100%_tax', 'src/worker.ts'),
-            mkSym('s4', 'function', 'win_path\\trail', 'src/worker.ts'),
+            mkSym('s4', 'function', 'win_path\\\\trail', 'src/worker.ts'),
             mkSym('s5', 'function', 'plainHelper', 'src/worker.ts'),
+            mkSym('s6', 'class', '決済ゲートウェイ', 'src/worker.ts'),
+            mkSym('s7', 'function', 'caféHandler', 'src/worker.ts'),
+            mkSym('s8', 'function', 'λEngine', 'src/worker.ts'),
           ],
           edges: [],
           refs: [],
@@ -952,23 +1222,40 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
         (await store.findNodesByNameSubstringMulti(['Service'])).get('Service')?.[0]?.node.id
       ).toBe('s1');
 
-      // --- Mode B: Server-side PostgreSQL search_tsv + escaped ILIKE (`SPANNERCG_NO_SEARCH_SHIM=1`) ---
+      // --- Mode B: Server-side PostgreSQL search_tsv + escaped LIKE (`SPANNERCG_NO_SEARCH_SHIM=1`) ---
       process.env.SPANNERCG_NO_SEARCH_SHIM = '1';
       expect(await store.hasSearchShim()).toBe(false);
 
-      // 1. Token, prefix, filter-only (`kind:class`), path filter, and fuzzy typo search
+      // 1. Token, prefix, empty/unfiltered (`searchAllByFilters` limit * 5 parity), filter-only, path filter, and fuzzy typo search
       expect((await store.searchNodes('WorkerService'))[0]?.node.id).toBe('s1');
       expect((await store.searchNodes('Work'))[0]?.node.id).toBe('s1');
-      expect((await store.searchNodes('kind:class')).map((r) => r.node.id)).toEqual(['s1']);
+      expect((await store.searchNodes('kind:class')).map((r) => r.node.id).sort()).toEqual([
+        's1',
+        's6',
+      ]);
       expect((await store.searchNodes('WorkerService path:worker'))[0]?.node.id).toBe('s1');
       expect((await store.searchNodes('plainHelpr')).map((r) => r.node.id)).toContain('s5');
-      expect(await store.searchNodes('')).toEqual([]);
+      // Empty / whitespace unfiltered query delegates to searchAllByFilters({ limit: limit * 5 }) matching SpannerStore
+      expect((await store.searchNodes('', { limit: 1 })).length).toBe(5);
+      expect((await store.searchNodes('   ', { limit: 2 })).length).toBe(2);
 
-      const pgMulti = await store.searchNodesMulti(['WorkerService', 'plainHelper']);
+      // 2. tsquery operator-heavy strings, punctuation-only strings, and non-ASCII / CJK queries (zero syntax errors!)
+      await expect(store.searchNodes("! & | ( ) : ' \" * < >")).resolves.toEqual([]);
+      await expect(store.searchNodes('AND OR NOT NEAR')).resolves.toEqual([]);
+      await expect(store.searchNodes(':::: ... !@#$')).resolves.toEqual([]);
+      const opWithToken = await store.searchNodes("Worker & ! ( ) | : ' \" * < >");
+      expect(opWithToken[0]?.node.id).toBe('s1');
+
+      expect((await store.searchNodes('決済ゲートウェイ'))[0]?.node.id).toBe('s6');
+      expect((await store.searchNodes('決済'))[0]?.node.id).toBe('s6');
+      expect((await store.searchNodes('caféHandler'))[0]?.node.id).toBe('s7');
+      expect((await store.searchNodes('λEngine'))[0]?.node.id).toBe('s8');
+
+      const pgMulti = await store.searchNodesMulti(['WorkerService', '決済ゲートウェイ']);
       expect(pgMulti.get('WorkerService')?.[0]?.node.id).toBe('s1');
-      expect(pgMulti.get('plainHelper')?.[0]?.node.id).toBe('s5');
+      expect(pgMulti.get('決済ゲートウェイ')?.[0]?.node.id).toBe('s6');
 
-      // 2. Direct name/prefix/exact lookups without SearchShim
+      // 3. Direct name/prefix/exact lookups without SearchShim
       expect((await store.getNodesByName('WorkerService')).map((n) => n.id)).toEqual(['s1']);
       expect((await store.getNodesByNames(['WorkerService'])).get('WorkerService')?.[0]?.id).toBe(
         's1'
@@ -980,33 +1267,37 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
       expect((await store.getNodesByNamePrefix('calc_100%')).map((n) => n.id)).toEqual(['s3']);
       expect((await store.findNodesByExactName(['WorkerService', 'plainHelper'])).length).toBe(2);
 
-      // 3. Metacharacter & trailing-backslash safety (`%`, `_`, `\`)
+      // 4. Metacharacter & trailing-backslash safety (`%`, `_`, `\`)
       // `%` MUST NOT wildcard-match `WorkerService` or `plainHelper`!
       const pctSearch = await store.searchNodes('100%');
       expect(pctSearch.map((r) => r.node.id)).toEqual(['s3']);
+      const doublePctLike = await store.searchNodes('%_tax');
+      expect(doublePctLike.map((r) => r.node.id)).toEqual(['s3']);
       const barePctSub = await store.findNodesByNameSubstring('%');
       expect(barePctSub.map((r) => r.node.id)).toEqual(['s3']);
 
       // `_` MUST NOT wildcard-match single characters in `WorkerService` or `plainHelper`!
       const bareUnderscoreSub = await store.findNodesByNameSubstring('_');
       expect(bareUnderscoreSub.map((r) => r.node.id).sort()).toEqual(['s2', 's3', 's4']);
-      const bareUnderscoreSearch = await store.searchNodes('_');
-      expect(bareUnderscoreSearch.map((r) => r.node.id).sort()).toEqual(['s2', 's3', 's4']);
+      const doubleUnderscoreSearch = await store.searchNodes('__');
+      expect(doubleUnderscoreSearch.map((r) => r.node.id)).toEqual(['s2']);
 
       // Trailing `\` MUST NOT raise PostgreSQL `SQLSTATE 22025` (invalid escape sequence)!
       const trailingBackslashSearch = await store.searchNodes('win_path\\');
       expect(trailingBackslashSearch.map((r) => r.node.id)).toEqual(['s4']);
-      const bareBackslashSearch = await store.searchNodes('\\');
-      expect(bareBackslashSearch.map((r) => r.node.id)).toEqual(['s4']);
-      const trailingBackslashSub = await store.findNodesByNameSubstring('path\\');
+      const doubleBackslashSearch = await store.searchNodes('\\\\');
+      expect(doubleBackslashSearch.map((r) => r.node.id)).toEqual(['s4']);
+      const bareBackslashSub = await store.findNodesByNameSubstring('\\');
+      expect(bareBackslashSub.map((r) => r.node.id)).toEqual(['s4']);
+      const trailingBackslashSub = await store.findNodesByNameSubstring('path\\\\');
       expect(trailingBackslashSub.map((r) => r.node.id)).toEqual(['s4']);
 
       const multiSpecial = await store.findNodesByNameSubstringMulti(
-        ['100%', 'path\\', 'Service'],
+        ['100%', 'path\\\\', 'Service'],
         { excludePrefix: true }
       );
       expect(multiSpecial.get('100%')?.map((r) => r.node.id)).toEqual(['s3']);
-      expect(multiSpecial.get('path\\')?.map((r) => r.node.id)).toEqual(['s4']);
+      expect(multiSpecial.get('path\\\\')?.map((r) => r.node.id)).toEqual(['s4']);
       expect(multiSpecial.get('Service')?.map((r) => r.node.id)).toEqual(['s1']);
     } finally {
       if (savedNoShim === undefined) delete process.env.SPANNERCG_NO_SEARCH_SHIM;

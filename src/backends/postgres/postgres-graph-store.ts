@@ -8,15 +8,15 @@
  *   - Zero session-pinned `search_path` or session advisory locks (`REQ-AWS-02`).
  *   - Transaction-scoped `pg_advisory_xact_lock` serializing concurrent DDL
  *     bootstraps and missing-row `casMetadata` / `stampMetadataAtomic` fences.
- *   - Columnar `UNNEST(...)` bulk writes (`<= 21` bind parameters regardless of
- *     row count) with intra-batch primary-key deduplication (`SQLSTATE 21000`
- *     proof), `ON CONFLICT` retry idempotency, `\u0000` NUL-byte stripping, and
- *     UTF-8 byte clamping (`REQ-PAR-05`).
+ *   - Columnar `UNNEST(...)` bulk writes (`<= 22` bind parameters regardless of
+ *     row count), dual row-count + UTF-8 byte-budget chunking (`<= 32 MiB`),
+ *     deterministic `COLLATE "C"` primary-key row ordering + bounded jittered
+ *     retry on `40P01`/`40001` (`REQ-PAR-05`).
  *   - Canonical `(kind, other_endpoint, line_key, col_key)` byte-order (`COLLATE "C"`)
  *     edge queries (`REQ-PAR-04`).
  *   - Default exact-parity `SearchShim` (`node:sqlite` FTS5) + server-side
- *     `search_tsv` (`ts_rank_cd`) & escaped `ILIKE ... ESCAPE '\'` fallback
- *     when `SPANNERCG_NO_SEARCH_SHIM=1`.
+ *     `search_tsv` (`ts_rank_cd`) & `idx_nodes_name_trgm`-accelerated
+ *     `name_lower LIKE ... ESCAPE '\'` fallback when `SPANNERCG_NO_SEARCH_SHIM=1`.
  */
 
 import { createHash } from 'node:crypto';
@@ -67,9 +67,14 @@ const PG_DDL_LOCK_NAMESPACE = 1936748359;
 const PG_META_CAS_LOCK_NAMESPACE = 1936748360;
 
 const WRITE_ROW_CHUNK = 5_000;
+const VOCAB_ROW_CHUNK = 10_000;
 const DELETE_PATH_CHUNK = 1_000;
 const STREAM_KEY_CHUNK = 2_000;
 const STREAM_BATCH_ROWS = 2_000;
+
+export const DEFAULT_PG_UNNEST_BYTE_BUDGET = 32 * 1024 * 1024;
+export const DEFAULT_PG_GQL_TIMEOUT_MS = 30_000;
+const DEFAULT_PG_TRANSIENT_MAX_ATTEMPTS = 5;
 
 interface PgNodeRow extends QueryResultRow {
   id: string;
@@ -200,6 +205,211 @@ function stringifyPgJson(value: unknown): string {
 }
 
 /**
+ * Compare two strings in exact UTF-8 byte order (`COLLATE "C"`).
+ *
+ * Uses a zero-allocation UTF-16 loop for BMP characters below `0xD800` (where
+ * UTF-16 code-unit order is mathematically identical to UTF-8 byte order) and
+ * falls back to `Buffer.compare` only when surrogates or `0xE000..0xFFFF`
+ * characters appear.
+ */
+export function comparePgCCollation(a: string, b: string): number {
+  if (a === b) return 0;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca === cb) continue;
+    if (ca < 0xd800 && cb < 0xd800) {
+      return ca < cb ? -1 : 1;
+    }
+    return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  }
+  return a.length < b.length ? -1 : 1;
+}
+
+function compareEdgeWriteRowsByPk(a: PgEdgeWriteRow, b: PgEdgeWriteRow): number {
+  return (
+    comparePgCCollation(a.id, b.id) ||
+    comparePgCCollation(a.target, b.target) ||
+    comparePgCCollation(a.kind, b.kind) ||
+    a.line_key - b.line_key ||
+    a.col_key - b.col_key
+  );
+}
+
+/**
+ * Resolve per-`UNNEST` UTF-8 byte ceiling (default `32 MiB`, overrideable via
+ * `SPANNERCG_PG_UNNEST_MAX_BYTES`).
+ */
+export function resolvePgUnnestByteBudget(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.SPANNERCG_PG_UNNEST_MAX_BYTES?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.trunc(parsed);
+    }
+  }
+  return DEFAULT_PG_UNNEST_BYTE_BUDGET;
+}
+
+/**
+ * Resolve transaction-local `statement_timeout` (ms) for bounded server-side
+ * graph closure / flow-witness traversals.
+ */
+export function resolvePgGqlTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.SPANNERCG_PG_GQL_TIMEOUT_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 100) {
+      return Math.trunc(parsed);
+    }
+  }
+  return DEFAULT_PG_GQL_TIMEOUT_MS;
+}
+
+/**
+ * Partition `rows` into chunks bounded by BOTH `maxRows` AND `maxBytes`
+ * cumulative UTF-8 payload size. Always emits at least 1 row per chunk so a
+ * single large row never stalls progress.
+ */
+export function chunkRowsByByteBudget<T>(
+  rows: readonly T[],
+  maxRows: number,
+  maxBytes: number,
+  estimateRowBytes: (row: T) => number
+): T[][] {
+  if (rows.length === 0) return [];
+  const rowCap = Math.max(1, Math.trunc(maxRows));
+  const byteCap = Math.max(1, Math.trunc(maxBytes));
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const row of rows) {
+    const est = Math.max(1, estimateRowBytes(row));
+    if (current.length > 0 && (current.length >= rowCap || currentBytes + est > byteCap)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(row);
+    currentBytes += est;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+function byteLenNullable(s: string | null | undefined): number {
+  return s ? Buffer.byteLength(s, 'utf8') : 0;
+}
+
+function estimateNodeWriteRowBytes(r: PgNodeWriteRow): number {
+  return (
+    128 +
+    Buffer.byteLength(r.id, 'utf8') +
+    Buffer.byteLength(r.kind, 'utf8') +
+    Buffer.byteLength(r.name, 'utf8') +
+    Buffer.byteLength(r.qualified_name, 'utf8') +
+    Buffer.byteLength(r.file_path, 'utf8') +
+    Buffer.byteLength(r.language, 'utf8') +
+    byteLenNullable(r.docstring) +
+    byteLenNullable(r.signature) +
+    byteLenNullable(r.visibility) +
+    byteLenNullable(r.decorators) +
+    byteLenNullable(r.type_parameters) +
+    byteLenNullable(r.return_type)
+  );
+}
+
+function estimateEdgeWriteRowBytes(r: PgEdgeWriteRow): number {
+  return (
+    96 +
+    Buffer.byteLength(r.id, 'utf8') +
+    Buffer.byteLength(r.target, 'utf8') +
+    Buffer.byteLength(r.kind, 'utf8') +
+    byteLenNullable(r.provenance) +
+    byteLenNullable(r.metadata) +
+    Buffer.byteLength(r.source_file_path, 'utf8')
+  );
+}
+
+function estimateRefWriteRowBytes(r: PgRefWriteRow): number {
+  return (
+    96 +
+    Buffer.byteLength(r.ref_id, 'utf8') +
+    Buffer.byteLength(r.from_node_id, 'utf8') +
+    Buffer.byteLength(r.reference_name, 'utf8') +
+    Buffer.byteLength(r.reference_kind, 'utf8') +
+    byteLenNullable(r.candidates) +
+    Buffer.byteLength(r.file_path, 'utf8') +
+    Buffer.byteLength(r.language, 'utf8') +
+    Buffer.byteLength(r.status, 'utf8') +
+    Buffer.byteLength(r.name_tail, 'utf8')
+  );
+}
+
+function estimateFileWriteRowBytes(r: PgFileWriteRow): number {
+  return (
+    96 +
+    Buffer.byteLength(r.path, 'utf8') +
+    Buffer.byteLength(r.content_hash, 'utf8') +
+    byteLenNullable(r.scip_doc_hash) +
+    byteLenNullable(r.extractor_version) +
+    Buffer.byteLength(r.language, 'utf8') +
+    byteLenNullable(r.errors)
+  );
+}
+
+/**
+ * True when `err` is a transient PostgreSQL `40P01` (`deadlock_detected`) or
+ * `40001` (`serialization_failure`) conflict eligible for transaction retry.
+ */
+export function isTransientPgConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return code === '40P01' || code === '40001';
+}
+
+/**
+ * True ONLY when `err` carries PostgreSQL `SQLSTATE 42P01` (`undefined_table`).
+ * Prevents over-broad regex swallows from masking `42501` permission or `23503`
+ * foreign-key errors on `file_contents`.
+ */
+export function isPgUndefinedTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { code?: unknown }).code === '42P01';
+}
+
+/**
+ * Execute an idempotent PostgreSQL write unit with bounded jittered exponential
+ * backoff on transient `40P01` / `40001` serialization/deadlock conflicts.
+ */
+export async function withPgTransientRetry<T>(
+  fn: () => Promise<T>,
+  opts?: { maxAttempts?: number; baseDelayMs?: number }
+): Promise<T> {
+  const maxAttempts = Math.max(1, Math.trunc(opts?.maxAttempts ?? DEFAULT_PG_TRANSIENT_MAX_ATTEMPTS));
+  const baseDelayMs = Math.max(1, Math.trunc(opts?.baseDelayMs ?? 10));
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxAttempts || !isTransientPgConflict(err)) {
+        throw err;
+      }
+      const jittered = Math.max(
+        1,
+        Math.round(baseDelayMs * 2 ** (attempt - 1) * (0.5 + Math.random()))
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, jittered));
+    }
+  }
+}
+
+/**
  * Escape `\`, `%`, and `_` in user-supplied `LIKE` / `ILIKE` literal substrings
  * for use with `ESCAPE '\'` so wildcards never over-match and trailing `\` never
  * raises PostgreSQL `SQLSTATE 22025`.
@@ -209,12 +419,11 @@ export function escapePgLike(raw: string): string {
 }
 
 /**
- * Extract the last dotted or `::`-qualified identifier tail, matching SQLite
- * `QueryBuilder` (`util.greet` -> `greet`, `mod::fn` -> `fn`).
+ * Extract the last dotted identifier segment for `markRefsFailedByIds`,
+ * matching `SpannerStore.markRefsFailedByIds` (`referenceName.split('.').pop()`).
  */
 export function extractPgReferenceNameTail(referenceName: string): string {
-  const idx = Math.max(referenceName.lastIndexOf('.'), referenceName.lastIndexOf(':'));
-  return idx >= 0 ? referenceName.slice(idx + 1) : referenceName;
+  return referenceName.split('.').pop() ?? referenceName;
 }
 
 /**
@@ -282,6 +491,10 @@ export function asPostgresBackendError(err: unknown): SpannerBackendError {
     const recloned = new SpannerBackendError(cleanMsg, err.grpcCode);
     if (typeof err.stack === 'string') {
       recloned.stack = redactPostgresUrl(err.stack);
+    }
+    const existingCode = (err as { code?: unknown }).code;
+    if (typeof existingCode === 'string' && existingCode) {
+      Object.assign(recloned, { code: existingCode });
     }
     return recloned;
   }
@@ -431,6 +644,22 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         for (const stmt of statements) {
           await tx.query(stmt);
         }
+
+        // Create optional `gin_trgm_ops` index on `name_lower` inside its own
+        // SAVEPOINT so `name_lower LIKE ... ESCAPE '\'` substring fallback queries
+        // run via GIN trigram bitmap scans whenever `pg_trgm` is installed.
+        await tx.query('SAVEPOINT sp_trgm_idx');
+        try {
+          await tx.query(
+            `CREATE INDEX IF NOT EXISTS idx_nodes_name_trgm
+             ON ${quotedSchema}.nodes USING GIN (name_lower gin_trgm_ops)`
+          );
+          await tx.query('RELEASE SAVEPOINT sp_trgm_idx');
+        } catch {
+          await tx.query('ROLLBACK TO SAVEPOINT sp_trgm_idx');
+          await tx.query('RELEASE SAVEPOINT sp_trgm_idx');
+        }
+
         await tx.query(
           `INSERT INTO ${quotedSchema}.schema_versions (version, applied_at, description)
            VALUES (1, $1, 'PostgreSQL per-repo graph schema v1')
@@ -990,31 +1219,30 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     const ids = [...new Set(nodeIds.map(stripNullBytes))];
     const kindArr = kinds && kinds.length > 0 ? kinds : null;
 
-    const stripJoinedNode = (row: Record<string, unknown>): PgNodeRow =>
-      ({
-        id: row.n_id as string,
-        kind: row.n_kind as string,
-        name: row.n_name as string,
-        qualified_name: row.n_qualified_name as string,
-        file_path: row.n_file_path as string,
-        language: row.n_language as string,
-        start_line: row.n_start_line as number,
-        end_line: row.n_end_line as number,
-        start_column: row.n_start_column as number,
-        end_column: row.n_end_column as number,
-        docstring: row.n_docstring as string | null,
-        signature: row.n_signature as string | null,
-        visibility: row.n_visibility as string | null,
-        is_exported: row.n_is_exported as boolean | null,
-        is_async: row.n_is_async as boolean | null,
-        is_static: row.n_is_static as boolean | null,
-        is_abstract: row.n_is_abstract as boolean | null,
-        decorators: row.n_decorators as string | null,
-        type_parameters: row.n_type_parameters as string | null,
-        return_type: row.n_return_type as string | null,
-        file_seq: row.n_file_seq as number,
-        updated_at: row.n_updated_at as number,
-      });
+    const stripJoinedNode = (row: Record<string, unknown>): PgNodeRow => ({
+      id: row.n_id as string,
+      kind: row.n_kind as string,
+      name: row.n_name as string,
+      qualified_name: row.n_qualified_name as string,
+      file_path: row.n_file_path as string,
+      language: row.n_language as string,
+      start_line: row.n_start_line as number,
+      end_line: row.n_end_line as number,
+      start_column: row.n_start_column as number,
+      end_column: row.n_end_column as number,
+      docstring: row.n_docstring as string | null,
+      signature: row.n_signature as string | null,
+      visibility: row.n_visibility as string | null,
+      is_exported: row.n_is_exported as boolean | null,
+      is_async: row.n_is_async as boolean | null,
+      is_static: row.n_is_static as boolean | null,
+      is_abstract: row.n_is_abstract as boolean | null,
+      decorators: row.n_decorators as string | null,
+      type_parameters: row.n_type_parameters as string | null,
+      return_type: row.n_return_type as string | null,
+      file_seq: row.n_file_seq as number,
+      updated_at: row.n_updated_at as number,
+    });
 
     const runOutgoing = () =>
       this.q<Record<string, unknown>>(
@@ -1090,7 +1318,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   }
 
   // ===========================================================================
-  // Full-text & substring search (SearchShim default + PG search_tsv/ILIKE fallback)
+  // Full-text & substring search (SearchShim default + PG search_tsv/LIKE fallback)
   // ===========================================================================
 
   async searchNodes(query: string, options: SearchOptions = {}): Promise<SearchResult[]> {
@@ -1111,21 +1339,12 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         : options.languages;
     const { pathFilters, nameFilters } = parsed;
     const text = parsed.text;
-    const hasFilterDirectives =
-      parsed.kinds.length > 0 ||
-      parsed.languages.length > 0 ||
-      pathFilters.length > 0 ||
-      nameFilters.length > 0;
-
-    if (!text && !hasFilterDirectives && (!kinds || kinds.length === 0) && (!languages || languages.length === 0)) {
-      return [];
-    }
 
     let results = text
       ? await this.searchNodesFullText(text, { kinds, languages, limit, offset })
-      : await this.searchAllByFilters({ kinds, languages, limit: Math.max(limit * 5, 100) });
+      : await this.searchAllByFilters({ kinds, languages, limit: limit * 5 });
 
-    if (results.length === 0 && text.length >= 1) {
+    if (results.length === 0 && text.length >= 2) {
       results = await this.searchNodesLike(text, { kinds, languages, limit, offset });
     }
 
@@ -1140,7 +1359,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
       const terms = cleanQuery
         .split(/\s+/)
         .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 2 && !t.includes(':'));
+        .filter((t) => t.length >= 2);
       if (terms.length > 0) {
         const rows = await this.q<PgNodeRow>(
           `SELECT id, kind, name, qualified_name, file_path, language,
@@ -1212,25 +1431,17 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     const { kinds, languages, limit = 100, offset = 0 } = options;
     const clean = stripNullBytes(query);
 
-    // If the query contains LIKE metacharacters (`%`, `_`, `\`) that are not
-    // ordinary identifier characters, require literal substring verification or
-    // defer to the escaped ILIKE stage so `%`/`_`/`\` never over-match via token split.
-    if (/[%\\]/.test(clean)) {
-      return [];
-    }
-
+    // Extract contiguous Unicode letter/number lexemes (strictly disjoint from
+    // tsquery operators `& | ! ( ) : * < > ' \`) and quote each as `'token':*`.
     const tokens = clean
       .replace(/::/g, ' ')
-      .split(/[^A-Za-z0-9]+/)
+      .split(/[^\p{L}\p{N}]+/u)
       .map((t) => t.trim().toLowerCase())
       .filter((t) => t.length > 0 && !/^(?:and|or|not|near)$/i.test(t));
 
     if (tokens.length === 0) return [];
 
-    // If the user explicitly queried a snake_case literal with `_` (e.g. `foo_bar` or `_`),
-    // ensure we don't drop literal `_` specificity if `tsvector` splits on `_` — filter or
-    // fall back to `searchNodesLike` when `_` is present and no hit contains the literal.
-    const tsQueryExpr = [...new Set(tokens)].map((t) => `${t}:*`).join(' | ');
+    const tsQueryExpr = [...new Set(tokens)].map((t) => `'${t}':*`).join(' | ');
     const ftsLimit = Math.max(Math.trunc(limit) * 5, 100);
     const kindArr = kinds && kinds.length > 0 ? kinds : null;
     const langArr = languages && languages.length > 0 ? languages : null;
@@ -1251,23 +1462,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
       [tsQueryExpr, kindArr, langArr, ftsLimit, Math.max(0, Math.trunc(offset))]
     );
 
-    let mapped = rows.map((row) => ({ node: rowToNode(row), score: Number(row.score) }));
-    if (clean.includes('_')) {
-      const needle = clean.toLowerCase();
-      const exactSub = mapped.filter(
-        (r) =>
-          r.node.name.toLowerCase().includes(needle) ||
-          r.node.qualifiedName.toLowerCase().includes(needle) ||
-          (r.node.signature?.toLowerCase().includes(needle) ?? false) ||
-          (r.node.docstring?.toLowerCase().includes(needle) ?? false)
-      );
-      if (exactSub.length > 0) {
-        mapped = exactSub;
-      } else {
-        return [];
-      }
-    }
-    return mapped;
+    return rows.map((row) => ({ node: rowToNode(row), score: Number(row.score) }));
   }
 
   private async searchAllByFilters(options: {
@@ -1320,7 +1515,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
                 ELSE 0.5
               END)::double precision AS score
        FROM ${this.quotedSchema}.nodes
-       WHERE (name ILIKE $3 ESCAPE '\\' OR qualified_name ILIKE $3 ESCAPE '\\')
+       WHERE (name_lower LIKE $3 ESCAPE '\\' OR lower(qualified_name) LIKE $3 ESCAPE '\\')
          AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
          AND ($5::text[] IS NULL OR language = ANY($5::text[]))
        ORDER BY score DESC, char_length(name) ASC, name ASC
@@ -1372,7 +1567,7 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
       const dist = boundedEditDistance(name.toLowerCase(), lowered, maxDist);
       if (dist <= maxDist) candidates.push({ name, dist });
     }
-    candidates.sort((a, b) => a.dist - b.dist || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    candidates.sort((a, b) => a.dist - b.dist || comparePgCCollation(a.name, b.name));
     const capped = candidates.slice(0, Math.max(limit * 2, 50));
     if (capped.length === 0) return [];
 
@@ -1423,13 +1618,13 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
 
     const out = new Map<string, SearchResult[]>();
     for (const qy of queries) out.set(qy, []);
-    const nonEmpty = [...new Set(queries.filter((qy) => qy.trim().length > 0))];
-    if (nonEmpty.length === 0) return out;
+    const unique = [...new Set(queries)];
+    if (unique.length === 0) return out;
 
     const lists = await Promise.all(
-      nonEmpty.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[]))
+      unique.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[]))
     );
-    nonEmpty.forEach((qy, i) => out.set(qy, lists[i]!));
+    unique.forEach((qy, i) => out.set(qy, lists[i]!));
     return out;
   }
 
@@ -1662,9 +1857,10 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         [uniquePaths]
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/table not found|file_contents/i.test(msg)) return out;
-      throw err;
+      // Degrade ONLY on PostgreSQL `42P01` (`undefined_table` on pre-E3 schemas),
+      // never masking `42501` permission or transport errors.
+      if (isPgUndefinedTableError(err)) return out;
+      throw asPostgresBackendError(err);
     }
     for (const r of rows) {
       if (typeof r.content === 'string') out.set(r.path, r.content);
@@ -1678,7 +1874,8 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     this.assertOpen();
     if (entries.length === 0) return;
 
-    // Deduplicate intra-batch by primary key `path` (last write wins) before UNNEST.
+    // Deduplicate intra-batch by PK `path` (last write wins) and sort by `COLLATE "C"`
+    // byte order so concurrent processes acquire row locks deterministically.
     const byPath = new Map<string, { path: string; content: string; content_hash: string }>();
     for (const e of entries) {
       const p = clampIndexedString(e.path, 2000);
@@ -1688,29 +1885,41 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         content_hash: stripNullBytes(e.contentHash),
       });
     }
-    const deduped = [...byPath.values()];
+    const deduped = [...byPath.values()].sort((a, b) => comparePgCCollation(a.path, b.path));
+    const maxBytes = resolvePgUnnestByteBudget();
+    const chunks = chunkRowsByByteBudget(
+      deduped,
+      WRITE_ROW_CHUNK,
+      maxBytes,
+      (r) =>
+        64 +
+        Buffer.byteLength(r.path, 'utf8') +
+        Buffer.byteLength(r.content, 'utf8') +
+        Buffer.byteLength(r.content_hash, 'utf8')
+    );
 
     try {
-      await withPgTransaction(this.pool, async (tx) => {
-        for (let i = 0; i < deduped.length; i += WRITE_ROW_CHUNK) {
-          const slice = deduped.slice(i, i + WRITE_ROW_CHUNK);
-          await tx.query(
-            `INSERT INTO ${this.quotedSchema}.file_contents (path, content, content_hash)
-             SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
-             ON CONFLICT (path) DO UPDATE SET
-               content = EXCLUDED.content,
-               content_hash = EXCLUDED.content_hash`,
-            [
-              slice.map((r) => r.path),
-              slice.map((r) => r.content),
-              slice.map((r) => r.content_hash),
-            ]
-          );
-        }
-      });
+      for (const slice of chunks) {
+        await withPgTransientRetry(() =>
+          withPgTransaction(this.pool, async (tx) => {
+            await tx.query(
+              `INSERT INTO ${this.quotedSchema}.file_contents (path, content, content_hash)
+               SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+               ON CONFLICT (path) DO UPDATE SET
+                 content = EXCLUDED.content,
+                 content_hash = EXCLUDED.content_hash`,
+              [
+                slice.map((r) => r.path),
+                slice.map((r) => r.content),
+                slice.map((r) => r.content_hash),
+              ]
+            );
+          })
+        );
+      }
     } catch (err) {
       const wrapped = asPostgresBackendError(err);
-      if (/table not found|file_contents/i.test(wrapped.message)) return;
+      if (isPgUndefinedTableError(err) || isPgUndefinedTableError(wrapped)) return;
       throw wrapped;
     }
   }
@@ -2387,11 +2596,9 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     let callbackFailed = false;
     let callbackErr: unknown;
 
-    // Deduplicate keys cleanly
-    const cleanPairs = Object.entries(entries).map(([k, v]) => [
-      stripNullBytes(k),
-      stripNullBytes(v),
-    ] as const);
+    const cleanPairs = Object.entries(entries).map(
+      ([k, v]) => [stripNullBytes(k), stripNullBytes(v)] as const
+    );
 
     try {
       const committed = await withPgTransaction(this.pool, async (tx) => {
@@ -2420,8 +2627,11 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         if (cleanPairs.length > 0) {
           const byKey = new Map<string, string>();
           for (const [k, v] of cleanPairs) byKey.set(k, v);
-          const keys = [...byKey.keys()];
-          const vals = [...byKey.values()];
+          const sortedEntries = [...byKey.entries()].sort((a, b) =>
+            comparePgCCollation(a[0], b[0])
+          );
+          const keys = sortedEntries.map(([k]) => k);
+          const vals = sortedEntries.map(([, v]) => v);
           const now = Date.now();
           const stamps = keys.map(() => now);
           await tx.query(
@@ -2620,10 +2830,14 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     };
   }
 
-  private async upsertNodeRows(tx: PgTransactionClient, rows: PgNodeWriteRow[]): Promise<void> {
-    for (let i = 0; i < rows.length; i += WRITE_ROW_CHUNK) {
-      const s = rows.slice(i, i + WRITE_ROW_CHUNK);
-      // 21 bind parameters total (regardless of row count).
+  private async upsertNodeRows(
+    tx: PgTransactionClient,
+    rows: PgNodeWriteRow[],
+    maxBytes: number
+  ): Promise<void> {
+    const chunks = chunkRowsByByteBudget(rows, WRITE_ROW_CHUNK, maxBytes, estimateNodeWriteRowBytes);
+    for (const s of chunks) {
+      // 22 bind parameters total (regardless of row count).
       await tx.query(
         `INSERT INTO ${this.quotedSchema}.nodes (
            id, kind, name, qualified_name, file_path, language,
@@ -2693,11 +2907,16 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
 
   private async upsertVocabRows(
     tx: PgTransactionClient,
-    rows: Array<{ segment: string; name: string }>
+    rows: Array<{ segment: string; name: string }>,
+    maxBytes: number
   ): Promise<void> {
-    const CHUNK = 10_000;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const s = rows.slice(i, i + CHUNK);
+    const chunks = chunkRowsByByteBudget(
+      rows,
+      VOCAB_ROW_CHUNK,
+      maxBytes,
+      (r) => 32 + Buffer.byteLength(r.segment, 'utf8') + Buffer.byteLength(r.name, 'utf8')
+    );
+    for (const s of chunks) {
       await tx.query(
         `INSERT INTO ${this.quotedSchema}.name_segment_vocab (segment, name)
          SELECT * FROM unnest($1::text[], $2::text[])
@@ -2707,9 +2926,13 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     }
   }
 
-  private async upsertRefRows(tx: PgTransactionClient, rows: PgRefWriteRow[]): Promise<void> {
-    for (let i = 0; i < rows.length; i += WRITE_ROW_CHUNK) {
-      const s = rows.slice(i, i + WRITE_ROW_CHUNK);
+  private async upsertRefRows(
+    tx: PgTransactionClient,
+    rows: PgRefWriteRow[],
+    maxBytes: number
+  ): Promise<void> {
+    const chunks = chunkRowsByByteBudget(rows, WRITE_ROW_CHUNK, maxBytes, estimateRefWriteRowBytes);
+    for (const s of chunks) {
       // 12 bind parameters total.
       await tx.query(
         `INSERT INTO ${this.quotedSchema}.unresolved_refs (
@@ -2750,9 +2973,18 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     }
   }
 
-  private async upsertEdgeRows(tx: PgTransactionClient, rows: PgEdgeWriteRow[]): Promise<void> {
-    for (let i = 0; i < rows.length; i += WRITE_ROW_CHUNK) {
-      const s = rows.slice(i, i + WRITE_ROW_CHUNK);
+  private async upsertEdgeRows(
+    tx: PgTransactionClient,
+    rows: PgEdgeWriteRow[],
+    maxBytes: number
+  ): Promise<void> {
+    const chunks = chunkRowsByByteBudget(
+      rows,
+      WRITE_ROW_CHUNK,
+      maxBytes,
+      estimateEdgeWriteRowBytes
+    );
+    for (const s of chunks) {
       // 10 bind parameters total.
       await tx.query(
         `INSERT INTO ${this.quotedSchema}.edges (
@@ -2785,9 +3017,18 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     }
   }
 
-  private async upsertFileRows(tx: PgTransactionClient, rows: PgFileWriteRow[]): Promise<void> {
-    for (let i = 0; i < rows.length; i += WRITE_ROW_CHUNK) {
-      const s = rows.slice(i, i + WRITE_ROW_CHUNK);
+  private async upsertFileRows(
+    tx: PgTransactionClient,
+    rows: PgFileWriteRow[],
+    maxBytes: number
+  ): Promise<void> {
+    const chunks = chunkRowsByByteBudget(
+      rows,
+      WRITE_ROW_CHUNK,
+      maxBytes,
+      estimateFileWriteRowBytes
+    );
+    for (const s of chunks) {
       // 10 bind parameters total.
       await tx.query(
         `INSERT INTO ${this.quotedSchema}.files (
@@ -2836,13 +3077,15 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     if (bundles.length === 0) return;
     this.invalidateCaches();
 
-    // Deduplicate intra-batch by primary key on every table before UNNEST so
-    // PostgreSQL can NEVER fail with SQLSTATE 21000.
+    // Deduplicate intra-batch by PK on every table before UNNEST (SQLSTATE 21000
+    // proof), and scope `refTupleCounts` per storeFileBundles call identically
+    // to `SpannerStore.storeFileBundles`.
     const nodesById = new Map<string, PgNodeWriteRow>();
     const vocabByKey = new Map<string, { segment: string; name: string }>();
     const refsById = new Map<string, PgRefWriteRow>();
     const edgesByKey = new Map<string, PgEdgeWriteRow>();
     const filesByPath = new Map<string, PgFileWriteRow>();
+    const refTupleCounts = new Map<string, number>();
 
     for (const bundle of bundles) {
       bundle.nodes.forEach((node, idx) => {
@@ -2854,14 +3097,13 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         }
       });
 
-      const bundleRefTupleCounts = new Map<string, number>();
       for (const ref of bundle.refs) {
         const sig =
           `${stripNullBytes(ref.filePath ?? '')}\0${stripNullBytes(ref.fromNodeId)}\0` +
           `${stripNullBytes(ref.referenceName)}\0${stripNullBytes(ref.referenceKind)}\0` +
           `${Math.trunc(ref.line)}\0${Math.trunc(ref.column)}`;
-        const dupOrdinal = bundleRefTupleCounts.get(sig) ?? 0;
-        bundleRefTupleCounts.set(sig, dupOrdinal + 1);
+        const dupOrdinal = refTupleCounts.get(sig) ?? 0;
+        refTupleCounts.set(sig, dupOrdinal + 1);
         const refRow = this.refToRow(ref, dupOrdinal);
         refsById.set(refRow.ref_id, refRow);
       }
@@ -2890,23 +3132,34 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
       });
     }
 
-    const nodeRows = [...nodesById.values()];
-    const vocabRows = [...vocabByKey.values()];
-    const refRows = [...refsById.values()];
-    const edgeRows = [...edgesByKey.values()];
-    const fileRows = [...filesByPath.values()];
+    // Deterministically sort all row batches in `COLLATE "C"` primary-key order
+    // so concurrent sharded workers never deadlock on overlapping rows (`name_segment_vocab`, etc.).
+    const nodeRows = [...nodesById.values()].sort((a, b) => comparePgCCollation(a.id, b.id));
+    const vocabRows = [...vocabByKey.values()].sort(
+      (a, b) => comparePgCCollation(a.segment, b.segment) || comparePgCCollation(a.name, b.name)
+    );
+    const refRows = [...refsById.values()].sort((a, b) =>
+      comparePgCCollation(a.ref_id, b.ref_id)
+    );
+    const edgeRows = [...edgesByKey.values()].sort(compareEdgeWriteRowsByPk);
+    const fileRows = [...filesByPath.values()].sort((a, b) =>
+      comparePgCCollation(a.path, b.path)
+    );
+    const maxBytes = resolvePgUnnestByteBudget();
 
     try {
-      await withPgTransaction(this.pool, async (tx) => {
-        // Stage 1: nodes, segment vocab, and unresolved refs (must precede edges FK).
-        if (nodeRows.length > 0) await this.upsertNodeRows(tx, nodeRows);
-        if (vocabRows.length > 0) await this.upsertVocabRows(tx, vocabRows);
-        if (refRows.length > 0) await this.upsertRefRows(tx, refRows);
-        // Stage 2: edges (references nodes(id) ON DELETE CASCADE).
-        if (edgeRows.length > 0) await this.upsertEdgeRows(tx, edgeRows);
-        // Stage 3: files receipt markers last.
-        if (fileRows.length > 0) await this.upsertFileRows(tx, fileRows);
-      });
+      await withPgTransientRetry(() =>
+        withPgTransaction(this.pool, async (tx) => {
+          // Stage 1: nodes, segment vocab, and unresolved refs (must precede edges FK).
+          if (nodeRows.length > 0) await this.upsertNodeRows(tx, nodeRows, maxBytes);
+          if (vocabRows.length > 0) await this.upsertVocabRows(tx, vocabRows, maxBytes);
+          if (refRows.length > 0) await this.upsertRefRows(tx, refRows, maxBytes);
+          // Stage 2: edges (references nodes(id) ON DELETE CASCADE).
+          if (edgeRows.length > 0) await this.upsertEdgeRows(tx, edgeRows, maxBytes);
+          // Stage 3: files receipt markers last.
+          if (fileRows.length > 0) await this.upsertFileRows(tx, fileRows, maxBytes);
+        })
+      );
     } catch (err) {
       throw asPostgresBackendError(err);
     }
@@ -2917,39 +3170,43 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     if (filePaths.length === 0) return;
     this.invalidateCaches();
 
-    const uniquePaths = [...new Set(filePaths.map((p) => clampIndexedString(p, 2000)))];
+    const uniquePaths = [...new Set(filePaths.map((p) => clampIndexedString(p, 2000)))].sort(
+      comparePgCCollation
+    );
 
     try {
       for (let i = 0; i < uniquePaths.length; i += DELETE_PATH_CHUNK) {
         const chunkPaths = uniquePaths.slice(i, i + DELETE_PATH_CHUNK);
-        await withPgTransaction(this.pool, async (tx) => {
-          // 1. Delete incoming cross-file edges pointing into doomed nodes
-          //    (outgoing edges cascade automatically when `nodes` are deleted).
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.edges e
-             USING ${this.quotedSchema}.nodes tgt
-             WHERE e.target = tgt.id
-               AND tgt.file_path = ANY($1::text[])`,
-            [chunkPaths]
-          );
-          // 2. Delete nodes (cascades outgoing edges) and unresolved_refs.
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.nodes
-             WHERE file_path = ANY($1::text[])`,
-            [chunkPaths]
-          );
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.unresolved_refs
-             WHERE file_path = ANY($1::text[])`,
-            [chunkPaths]
-          );
-          // 3. Delete files receipt markers last (cascades file_contents).
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.files
-             WHERE path = ANY($1::text[])`,
-            [chunkPaths]
-          );
-        });
+        await withPgTransientRetry(() =>
+          withPgTransaction(this.pool, async (tx) => {
+            // 1. Delete incoming cross-file edges pointing into doomed nodes
+            //    (outgoing edges cascade automatically when `nodes` are deleted).
+            await tx.query(
+              `DELETE FROM ${this.quotedSchema}.edges e
+               USING ${this.quotedSchema}.nodes tgt
+               WHERE e.target = tgt.id
+                 AND tgt.file_path = ANY($1::text[])`,
+              [chunkPaths]
+            );
+            // 2. Delete nodes (cascades outgoing edges) and unresolved_refs.
+            await tx.query(
+              `DELETE FROM ${this.quotedSchema}.nodes
+               WHERE file_path = ANY($1::text[])`,
+              [chunkPaths]
+            );
+            await tx.query(
+              `DELETE FROM ${this.quotedSchema}.unresolved_refs
+               WHERE file_path = ANY($1::text[])`,
+              [chunkPaths]
+            );
+            // 3. Delete files receipt markers last (cascades file_contents).
+            await tx.query(
+              `DELETE FROM ${this.quotedSchema}.files
+               WHERE path = ANY($1::text[])`,
+              [chunkPaths]
+            );
+          })
+        );
       }
     } catch (err) {
       throw asPostgresBackendError(err);
@@ -2968,12 +3225,15 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         edgesByKey.set(key, row);
       }
     }
-    const deduped = [...edgesByKey.values()];
+    const deduped = [...edgesByKey.values()].sort(compareEdgeWriteRowsByPk);
+    const maxBytes = resolvePgUnnestByteBudget();
 
     try {
-      await withPgTransaction(this.pool, async (tx) => {
-        await this.upsertEdgeRows(tx, deduped);
-      });
+      await withPgTransientRetry(() =>
+        withPgTransaction(this.pool, async (tx) => {
+          await this.upsertEdgeRows(tx, deduped, maxBytes);
+        })
+      );
     } catch (err) {
       throw asPostgresBackendError(err);
     }
@@ -3032,14 +3292,16 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
   async deleteRefsByIds(refIds: string[]): Promise<void> {
     this.assertOpen();
     if (refIds.length === 0) return;
-    const unique = [...new Set(refIds.map(stripNullBytes))];
+    const unique = [...new Set(refIds.map(stripNullBytes))].sort(comparePgCCollation);
     try {
       for (let i = 0; i < unique.length; i += WRITE_ROW_CHUNK) {
         const slice = unique.slice(i, i + WRITE_ROW_CHUNK);
-        await this.pool.query(
-          `DELETE FROM ${this.quotedSchema}.unresolved_refs
-           WHERE ref_id = ANY($1::text[])`,
-          [slice]
+        await withPgTransientRetry(() =>
+          this.pool.query(
+            `DELETE FROM ${this.quotedSchema}.unresolved_refs
+             WHERE ref_id = ANY($1::text[])`,
+            [slice]
+          )
         );
       }
     } catch (err) {
@@ -3060,22 +3322,24 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
         clampIndexedString(extractPgReferenceNameTail(referenceName), 2000)
       );
     }
-    const entries = [...tailById.entries()];
+    const entries = [...tailById.entries()].sort((a, b) => comparePgCCollation(a[0], b[0]));
 
     try {
-      await withPgTransaction(this.pool, async (tx) => {
-        for (let i = 0; i < entries.length; i += WRITE_ROW_CHUNK) {
-          const slice = entries.slice(i, i + WRITE_ROW_CHUNK);
-          await tx.query(
-            `UPDATE ${this.quotedSchema}.unresolved_refs AS u
-             SET status = 'failed',
-                 name_tail = v.name_tail
-             FROM unnest($1::text[], $2::text[]) AS v(ref_id, name_tail)
-             WHERE u.ref_id = v.ref_id`,
-            [slice.map(([id]) => id), slice.map(([, tail]) => tail)]
-          );
-        }
-      });
+      await withPgTransientRetry(() =>
+        withPgTransaction(this.pool, async (tx) => {
+          for (let i = 0; i < entries.length; i += WRITE_ROW_CHUNK) {
+            const slice = entries.slice(i, i + WRITE_ROW_CHUNK);
+            await tx.query(
+              `UPDATE ${this.quotedSchema}.unresolved_refs AS u
+               SET status = 'failed',
+                   name_tail = v.name_tail
+               FROM unnest($1::text[], $2::text[]) AS v(ref_id, name_tail)
+               WHERE u.ref_id = v.ref_id`,
+              [slice.map(([id]) => id), slice.map(([, tail]) => tail)]
+            );
+          }
+        })
+      );
     } catch (err) {
       throw asPostgresBackendError(err);
     }
@@ -3201,15 +3465,9 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     if (ids.length === 0) return new Set();
     const unique = [...new Set(ids.map(stripNullBytes))];
     const rows = await this.q<{ nid: string }>(
-      `SELECT e.id AS nid
+      `SELECT DISTINCT CASE WHEN e.id = ANY($1::text[]) THEN e.id ELSE e.target END AS nid
        FROM ${this.quotedSchema}.edges e
-       WHERE e.id = ANY($1::text[])
-         AND e.provenance = 'heuristic'
-         AND e.kind IN ('calls', 'references', 'imports', 'instantiates')
-       UNION
-       SELECT e.target AS nid
-       FROM ${this.quotedSchema}.edges e
-       WHERE e.target = ANY($1::text[])
+       WHERE (e.id = ANY($1::text[]) OR e.target = ANY($1::text[]))
          AND e.provenance = 'heuristic'
          AND e.kind IN ('calls', 'references', 'imports', 'instantiates')`,
       [unique]
@@ -3217,6 +3475,12 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     return new Set(rows.map((r) => r.nid));
   }
 
+  /**
+   * Polynomial `O(V + E)` level-wise BFS directed reachability closure with
+   * transaction-local `statement_timeout` (`SET LOCAL`-equivalent `set_config(..., true)`).
+   * Visits each reachable node at most once so dense diamond/hub graphs never
+   * suffer exponential `UNION ALL` simple-path enumeration.
+   */
   async gqlDirectedClosureIds(
     id: string,
     direction: 'outgoing' | 'incoming',
@@ -3227,46 +3491,61 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     const depthCap = Math.trunc(maxDepth);
     if (depthCap <= 0 || kinds.length === 0) return [];
     const anchor = stripNullBytes(id);
+    const timeoutSetting = `${resolvePgGqlTimeoutMs()}ms`;
 
-    if (direction === 'outgoing') {
-      const rows = await this.q<{ id: string }>(
-        `WITH RECURSIVE walk(id, depth, path) AS (
-           SELECT e.target AS id, 1 AS depth, ARRAY[e.target] AS path
-           FROM ${this.quotedSchema}.edges e
-           WHERE e.id = $1 AND e.kind = ANY($2::text[])
-           UNION ALL
-           SELECT e.target AS id, w.depth + 1 AS depth, w.path || e.target AS path
-           FROM walk w
-           JOIN ${this.quotedSchema}.edges e ON e.id = w.id
-           WHERE w.depth < $3::int
-             AND e.kind = ANY($2::text[])
-             AND NOT (e.target = ANY(w.path))
-         )
-         SELECT DISTINCT id FROM walk`,
-        [anchor, kinds, depthCap]
+    try {
+      return await withPgTransaction(
+        this.pool,
+        async (tx) => {
+          await tx.query("SELECT set_config('statement_timeout', $1::text, true)", [
+            timeoutSetting,
+          ]);
+          const visited = new Set<string>();
+          let frontier: string[] = [anchor];
+
+          for (let depth = 1; depth <= depthCap && frontier.length > 0; depth++) {
+            const res =
+              direction === 'outgoing'
+                ? await tx.query<{ id: string }>(
+                    `SELECT DISTINCT e.target AS id
+                     FROM ${this.quotedSchema}.edges e
+                     WHERE e.id = ANY($1::text[])
+                       AND e.kind = ANY($2::text[])`,
+                    [frontier, kinds]
+                  )
+                : await tx.query<{ id: string }>(
+                    `SELECT DISTINCT e.id AS id
+                     FROM ${this.quotedSchema}.edges e
+                     WHERE e.target = ANY($1::text[])
+                       AND e.kind = ANY($2::text[])`,
+                    [frontier, kinds]
+                  );
+
+            const nextFrontier: string[] = [];
+            for (const row of res.rows) {
+              if (!visited.has(row.id)) {
+                visited.add(row.id);
+                nextFrontier.push(row.id);
+              }
+            }
+            frontier = nextFrontier;
+          }
+
+          return [...visited];
+        },
+        { readOnly: true }
       );
-      return rows.map((r) => r.id);
+    } catch (err) {
+      throw asPostgresBackendError(err);
     }
-
-    const rows = await this.q<{ id: string }>(
-      `WITH RECURSIVE walk(id, depth, path) AS (
-         SELECT e.id AS id, 1 AS depth, ARRAY[e.id] AS path
-         FROM ${this.quotedSchema}.edges e
-         WHERE e.target = $1 AND e.kind = ANY($2::text[])
-         UNION ALL
-         SELECT e.id AS id, w.depth + 1 AS depth, w.path || e.id AS path
-         FROM walk w
-         JOIN ${this.quotedSchema}.edges e ON e.target = w.id
-         WHERE w.depth < $3::int
-           AND e.kind = ANY($2::text[])
-           AND NOT (e.id = ANY(w.path))
-       )
-       SELECT DISTINCT id FROM walk`,
-      [anchor, kinds, depthCap]
-    );
-    return rows.map((r) => r.id);
   }
 
+  /**
+   * Polynomial `O(|seeds| * (V + E))` level-wise shortest-path witness search
+   * (`1..7` hops over `calls` edges, `seed <> sink`) with transaction-local
+   * `statement_timeout`. Each `(seed, node)` pair is visited at most once and
+   * reconstructs deterministic shortest witness `pathIds`.
+   */
   async gqlFlowWitnessesMulti(
     seedIds: string[],
     sinkIds: string[]
@@ -3277,43 +3556,101 @@ export class PostgresGraphStore implements GraphStore, PublicSurface<SpannerStor
     if (seedIds.length === 0 || sinkIds.length === 0) return out;
 
     const cleanSeeds = [...new Set(seedIds.map(stripNullBytes))];
-    const cleanSinks = [...new Set(sinkIds.map(stripNullBytes))];
+    const sinkSet = new Set<string>(sinkIds.map(stripNullBytes));
+    const timeoutSetting = `${resolvePgGqlTimeoutMs()}ms`;
 
-    const rows = await this.q<{ seed: string; sink: string; hops: number; path_ids: string[] }>(
-      `WITH RECURSIVE walk(seed, curr, hops, path_ids) AS (
-         SELECT e.id AS seed, e.target AS curr, 1 AS hops, ARRAY[e.id, e.target] AS path_ids
-         FROM ${this.quotedSchema}.edges e
-         WHERE e.id = ANY($1::text[])
-           AND e.kind = 'calls'
-           AND e.id <> e.target
-         UNION ALL
-         SELECT w.seed, e.target AS curr, w.hops + 1 AS hops, w.path_ids || e.target AS path_ids
-         FROM walk w
-         JOIN ${this.quotedSchema}.edges e ON e.id = w.curr
-         WHERE w.hops < 7
-           AND e.kind = 'calls'
-           AND NOT (e.target = ANY(w.path_ids))
-       ),
-       shortest AS (
-         SELECT DISTINCT ON (seed, curr)
-                seed, curr AS sink, hops, path_ids
-         FROM walk
-         WHERE curr = ANY($2::text[])
-           AND seed <> curr
-         ORDER BY seed ASC, curr ASC, hops ASC
-       )
-       SELECT seed, sink, hops, path_ids
-       FROM shortest
-       ORDER BY hops DESC, seed ASC, sink ASC`,
-      [cleanSeeds, cleanSinks]
-    );
+    const parentBySeed = new Map<string, Map<string, string>>();
+    const witnessesBySeed = new Map<
+      string,
+      Array<{ sink: string; hops: number; pathIds: string[] }>
+    >();
+    let activePairs: Array<{ seed: string; node: string }> = [];
 
-    for (const r of rows) {
-      out.get(r.seed)?.push({
-        sink: r.sink,
-        hops: Number(r.hops),
-        pathIds: Array.isArray(r.path_ids) ? r.path_ids : [],
-      });
+    for (const s of cleanSeeds) {
+      parentBySeed.set(s, new Map([[s, '']]));
+      witnessesBySeed.set(s, []);
+      activePairs.push({ seed: s, node: s });
+    }
+
+    const reconstructPath = (seed: string, target: string, parentMap: Map<string, string>): string[] => {
+      const rev: string[] = [target];
+      let curr = target;
+      while (curr !== seed) {
+        const prev = parentMap.get(curr);
+        if (!prev) break;
+        rev.push(prev);
+        curr = prev;
+      }
+      rev.reverse();
+      return rev;
+    };
+
+    try {
+      await withPgTransaction(
+        this.pool,
+        async (tx) => {
+          await tx.query("SELECT set_config('statement_timeout', $1::text, true)", [
+            timeoutSetting,
+          ]);
+
+          for (let hop = 1; hop <= 7 && activePairs.length > 0; hop++) {
+            const frontierNodes = [...new Set(activePairs.map((p) => p.node))];
+            const res = await tx.query<{ src: string; dst: string }>(
+              `SELECT DISTINCT e.id AS src, e.target AS dst
+               FROM ${this.quotedSchema}.edges e
+               WHERE e.id = ANY($1::text[])
+                 AND e.kind = 'calls'
+                 AND e.id <> e.target`,
+              [frontierNodes]
+            );
+            if (res.rows.length === 0) break;
+
+            const adj = new Map<string, string[]>();
+            for (const row of res.rows) {
+              let list = adj.get(row.src);
+              if (!list) {
+                list = [];
+                adj.set(row.src, list);
+              }
+              list.push(row.dst);
+            }
+            for (const list of adj.values()) {
+              list.sort(comparePgCCollation);
+            }
+
+            const nextPairs: Array<{ seed: string; node: string }> = [];
+            for (const { seed, node } of activePairs) {
+              const neighbors = adj.get(node);
+              if (!neighbors) continue;
+              const parentMap = parentBySeed.get(seed)!;
+              for (const dst of neighbors) {
+                if (parentMap.has(dst)) continue;
+                parentMap.set(dst, node);
+                nextPairs.push({ seed, node: dst });
+                if (sinkSet.has(dst)) {
+                  witnessesBySeed.get(seed)!.push({
+                    sink: dst,
+                    hops: hop,
+                    pathIds: reconstructPath(seed, dst, parentMap),
+                  });
+                }
+              }
+            }
+            activePairs = nextPairs;
+          }
+        },
+        { readOnly: true }
+      );
+    } catch (err) {
+      throw asPostgresBackendError(err);
+    }
+
+    for (const rawSeed of seedIds) {
+      const clean = stripNullBytes(rawSeed);
+      const found = [...(witnessesBySeed.get(clean) ?? [])].sort(
+        (a, b) => b.hops - a.hops || comparePgCCollation(a.sink, b.sink)
+      );
+      out.set(rawSeed, found);
     }
     return out;
   }

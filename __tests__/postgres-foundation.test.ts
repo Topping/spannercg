@@ -70,12 +70,21 @@ import { preflightSpanner } from '../src/db/spanner-preflight';
 import { SpannerStore } from '../src/db/spanner-store';
 import { SpannerBackendError } from '../src/errors';
 import {
+  DEFAULT_PG_GQL_TIMEOUT_MS,
+  DEFAULT_PG_UNNEST_BYTE_BUDGET,
   PostgresGraphStore,
   asPostgresBackendError,
+  chunkRowsByByteBudget,
   classifyPostgresGrpcCode,
+  comparePgCCollation,
   escapePgLike,
   extractPgReferenceNameTail,
+  isPgUndefinedTableError,
+  isTransientPgConflict,
   openPostgresGraphStore,
+  resolvePgGqlTimeoutMs,
+  resolvePgUnnestByteBudget,
+  withPgTransientRetry,
 } from '../src/backends/postgres/postgres-graph-store';
 import { POSTGRES_TYPE_CONFORMANCE_VERIFIED } from '../src/backends/postgres/type-conformance';
 import { RegistryStore } from '../src/registry/registry-store';
@@ -1406,17 +1415,93 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(beginFail.getReleasedErr()).toBeInstanceOf(Error);
   });
 
-  it('PostgresGraphStore pure helpers: type conformance, LIKE escaping, reference tail, and SQLSTATE -> gRPC error mapping + redaction', () => {
+  it('PostgresGraphStore pure helpers: type conformance, C collation, byte-budget chunking, transient retry, LIKE escaping, reference tail, and SQLSTATE -> gRPC error mapping + redaction', async () => {
     expect(POSTGRES_TYPE_CONFORMANCE_VERIFIED).toBe(true);
+
+    // comparePgCCollation matches exact UTF-8 byte order (including surrogate vs high-BMP >= 0xD800!)
+    expect(comparePgCCollation('same', 'same')).toBe(0);
+    expect(comparePgCCollation('abc', 'abcd')).toBe(-1);
+    expect(comparePgCCollation('abcd', 'abc')).toBe(1);
+    expect(comparePgCCollation('type:Alpha', 'type_alias:Beta')).toBe(-1);
+    // U+E000 (3-byte UTF-8: EE 80 80, UTF-16: 0xE000) vs U+1F600 (4-byte UTF-8: F0 9F 98 80, UTF-16: 0xD83D 0xDE00):
+    // UTF-16 `<` puts 0xD83D < 0xE000, whereas UTF-8 `COLLATE "C"` puts EE < F0!
+    expect(comparePgCCollation('\uE000', '😀')).toBeLessThan(0);
+    expect(comparePgCCollation('😀', '\uE000')).toBeGreaterThan(0);
+
+    // chunkRowsByByteBudget enforces both maxRows and maxBytes while allowing oversized 1-row chunks
+    expect(chunkRowsByByteBudget([], 10, 100, () => 10)).toEqual([]);
+    expect(chunkRowsByByteBudget(['a', 'bb', 'ccc', 'dddd'], 2, 100, (s) => s.length)).toEqual([
+      ['a', 'bb'],
+      ['ccc', 'dddd'],
+    ]);
+    expect(chunkRowsByByteBudget([10, 20, 90, 15, 15], 10, 35, (n) => n)).toEqual([
+      [10, 20],
+      [90],
+      [15, 15],
+    ]);
+
+    expect(resolvePgUnnestByteBudget({})).toBe(DEFAULT_PG_UNNEST_BYTE_BUDGET);
+    expect(resolvePgUnnestByteBudget({ SPANNERCG_PG_UNNEST_MAX_BYTES: '8192' })).toBe(8192);
+    expect(resolvePgUnnestByteBudget({ SPANNERCG_PG_UNNEST_MAX_BYTES: 'invalid' })).toBe(
+      DEFAULT_PG_UNNEST_BYTE_BUDGET
+    );
+
+    expect(resolvePgGqlTimeoutMs({})).toBe(DEFAULT_PG_GQL_TIMEOUT_MS);
+    expect(resolvePgGqlTimeoutMs({ SPANNERCG_PG_GQL_TIMEOUT_MS: '5000' })).toBe(5000);
+    expect(resolvePgGqlTimeoutMs({ SPANNERCG_PG_GQL_TIMEOUT_MS: 'bad' })).toBe(
+      DEFAULT_PG_GQL_TIMEOUT_MS
+    );
+
+    // isTransientPgConflict, isPgUndefinedTableError, and withPgTransientRetry
+    expect(isTransientPgConflict(null)).toBe(false);
+    expect(isTransientPgConflict({ code: '40P01' })).toBe(true);
+    expect(isTransientPgConflict({ code: '40001' })).toBe(true);
+    expect(isTransientPgConflict({ code: '23505' })).toBe(false);
+
+    expect(isPgUndefinedTableError(null)).toBe(false);
+    expect(isPgUndefinedTableError({ code: '42P01' })).toBe(true);
+    expect(isPgUndefinedTableError({ code: '42501' })).toBe(false);
+    expect(isPgUndefinedTableError({ code: '23503' })).toBe(false);
+
+    let retryCount = 0;
+    const recovered = await withPgTransientRetry(
+      async () => {
+        retryCount++;
+        if (retryCount === 1) throw Object.assign(new Error('deadlock'), { code: '40P01' });
+        if (retryCount === 2) throw Object.assign(new Error('serialization'), { code: '40001' });
+        return 'converged';
+      },
+      { maxAttempts: 4, baseDelayMs: 1 }
+    );
+    expect(recovered).toBe('converged');
+    expect(retryCount).toBe(3);
+
+    await expect(
+      withPgTransientRetry(
+        async () => {
+          throw Object.assign(new Error('fk violation'), { code: '23503' });
+        },
+        { maxAttempts: 3, baseDelayMs: 1 }
+      )
+    ).rejects.toThrow('fk violation');
+
+    await expect(
+      withPgTransientRetry(
+        async () => {
+          throw Object.assign(new Error('persistent deadlock'), { code: '40P01' });
+        },
+        { maxAttempts: 2, baseDelayMs: 1 }
+      )
+    ).rejects.toThrow('persistent deadlock');
 
     // escapePgLike escapes \, %, and _ while stripping NUL bytes
     expect(escapePgLike('plainName')).toBe('plainName');
     expect(escapePgLike('100%_done\\')).toBe('100\\%\\_done\\\\');
     expect(escapePgLike('a\u0000b%c_d\\')).toBe('ab\\%c\\_d\\\\');
 
-    // extractPgReferenceNameTail handles dotted and :: qualifiers
+    // extractPgReferenceNameTail matches SpannerStore.markRefsFailedByIds (`.` split)
     expect(extractPgReferenceNameTail('util.doThing')).toBe('doThing');
-    expect(extractPgReferenceNameTail('crate::mod::run_task')).toBe('run_task');
+    expect(extractPgReferenceNameTail('crate::mod::run_task')).toBe('crate::mod::run_task');
     expect(extractPgReferenceNameTail('bareFn')).toBe('bareFn');
 
     // classifyPostgresGrpcCode covers every SQLSTATE & network code class

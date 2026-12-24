@@ -14,9 +14,9 @@
 const fs = require('fs');
 const path = require('path');
 
-// Phase 1A floor: 2 (`__tests__/harness-smoke-pg.test.ts`, `__tests__/postgres-pool-pg.test.ts`).
+// Phase 1B floor: 3 (`harness-smoke-pg.test.ts`, `postgres-pool-pg.test.ts`, `postgres-graph-store-pg.test.ts`).
 // Ratchet upward in Phase 1, Phase 2, and Phase 3 as `*-pg.test.ts` suites land.
-const EXPECTED_MIN_PG_SUITES = 2;
+const EXPECTED_MIN_PG_SUITES = 3;
 
 const reportPath = process.argv[2] || 'pg-results.json';
 const mode = process.argv[3] || 'deterministic';
