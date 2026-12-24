@@ -23,6 +23,12 @@
  */
 
 import { it, expect, beforeAll, afterAll, vi } from 'vitest';
+
+const SAVED_HANDLE_CEILING = vi.hoisted(() => {
+  const prev = process.env.SPANNERCG_REPO_HANDLE_CEILING;
+  process.env.SPANNERCG_REPO_HANDLE_CEILING = '2';
+  return prev;
+});
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -289,6 +295,11 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }
+    if (SAVED_HANDLE_CEILING === undefined) {
+      delete process.env.SPANNERCG_REPO_HANDLE_CEILING;
+    } else {
+      process.env.SPANNERCG_REPO_HANDLE_CEILING = SAVED_HANDLE_CEILING;
+    }
     __clearAttachCachesForTests();
     for (const dir of dirs.values()) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -437,16 +448,36 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
     const sharedPool = getSharedPostgresPool(pgEnv.appUrl);
     expect(getActivePostgresPoolCount()).toBe(1);
 
-    // Open RepoRouter handles for all 3 repos + direct graph & registry handles
-    const routerCgs: CodeGraph[] = [];
-    for (const r of REPOS) {
-      const resolved = await router!.resolve(r.repoId);
-      expect(resolved.ok).toBe(true);
-      if (resolved.ok) {
-        routerCgs.push(await router!.open(resolved.repo));
-      }
+    // Open active RepoRouter handles on `router!` (2 repos, matching HANDLE_CEILING=2)
+    // plus a dedicated `cRouter` on the same single module graph to drive 3-repo LRU eviction.
+    const invResolved = await router!.resolve(REMOTE.repoId);
+    const gwResolved = await router!.resolve(REMOTE2.repoId);
+    if (!invResolved.ok || !gwResolved.ok) {
+      throw new Error('expected remote repos to resolve on primary router');
     }
-    expect(routerCgs).toHaveLength(3);
+    const routerInvCg = await router!.open(invResolved.repo);
+    const routerGwCg = await router!.open(gwResolved.repo);
+
+    const cRouter = new RepoRouter({
+      backend: 'postgres',
+      gcpProjectId: 'postgres',
+      instance: 'postgres',
+      database: REG_DB,
+      postgresUrl: pgEnv.appUrl,
+      repoId: '',
+    });
+    const r0 = await cRouter.resolve(REPOS[0].repoId);
+    const r1 = await cRouter.resolve(REPOS[1].repoId);
+    const r2 = await cRouter.resolve(REPOS[2].repoId);
+    if (!r0.ok || !r1.ok || !r2.ok) {
+      throw new Error('expected all 3 repos to resolve on cRouter');
+    }
+
+    // Open Repo 0 (oldest `lastUsed`) then Repo 1 on `cRouter` -> fills ceiling (2 / 2)
+    const cCg0 = await cRouter.open(r0.repo);
+    await new Promise((r) => setTimeout(r, 15));
+    const cCg1 = await cRouter.open(r1.repo);
+    await new Promise((r) => setTimeout(r, 15));
 
     const directGraphs = REPOS.map((r) => SpannerStore.open(graphCfg(r.db)));
     const directRegA = RegistryStore.open(regCfg(REG_DB));
@@ -455,7 +486,9 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
     try {
       // 1. Every store instance (`RepoRouter` attached stores, direct `PostgresGraphStore`s,
       //    and `PostgresRegistryStore`s) holds the EXACT same `pg.Pool` singleton reference!
-      for (const cg of routerCgs) {
+      const cStore0 = unwrapPgGraphStore(cCg0);
+      const cStore1 = unwrapPgGraphStore(cCg1);
+      for (const cg of [routerInvCg, routerGwCg, cCg0, cCg1]) {
         const innerStore = unwrapPgGraphStore(cg);
         const innerPool = (innerStore as unknown as { pool: Pool }).pool;
         expect(innerPool).toBe(sharedPool);
@@ -470,16 +503,20 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
       }
       expect(getActivePostgresPoolCount()).toBe(1);
 
-      // 2. Concurrent multi-repo + registry query burst stays strictly within `DEFAULT_PG_POOL_MAX`
+      // 2. Concurrent multi-repo + registry query burst across active handles stays
+      //    strictly within `DEFAULT_PG_POOL_MAX`
       const burstResults = await Promise.all([
         ...directGraphs.map((g) => g.getNodeAndEdgeCount()),
-        ...routerCgs.map((cg) => cg.getStats()),
+        routerInvCg.getStats(),
+        routerGwCg.getStats(),
+        cCg0.getStats(),
+        cCg1.getStats(),
         directRegA.listRepos(),
         directRegB.getRepo(REMOTE.repoId),
         handler!.execute('spannercg_explore', { query: REMOTE.flowQuery, repo: REMOTE.repoId }),
         handler!.execute('spannercg_explore', { query: REMOTE2.flowQuery, repo: REMOTE2.repoId }),
       ]);
-      expect(burstResults.length).toBe(10);
+      expect(burstResults.length).toBe(11);
       expect(sharedPool.totalCount).toBeGreaterThanOrEqual(1);
       expect(sharedPool.totalCount).toBeLessThanOrEqual(DEFAULT_PG_POOL_MAX);
 
@@ -506,76 +543,26 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
       expect((await directGraphs[2]!.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
       expect((await directRegB.listRepos()).length).toBe(3);
 
-      // 4. True LRU ceiling eviction under `SPANNERCG_REPO_HANDLE_CEILING=2`:
-      //    `HANDLE_CEILING` in `src/mcp/repo-router.ts` is evaluated at module load,
-      //    so reload `repo-router.ts` with `SPANNERCG_REPO_HANDLE_CEILING=2` while
-      //    routing `openGraph`/`listRepos` through the active module's `CodeGraph`
-      //    and `RegistryStore` so every handle shares `sharedPool`.
-      const savedCeiling = process.env.SPANNERCG_REPO_HANDLE_CEILING;
-      let ceilingRouter: { closeAll(): void } | null = null;
-      try {
-        process.env.SPANNERCG_REPO_HANDLE_CEILING = '2';
-        vi.resetModules();
-        const { RepoRouter: CeilingRepoRouter } = await import('../src/mcp/repo-router');
-        const cRouter = new CeilingRepoRouter(
-          {
-            backend: 'postgres',
-            gcpProjectId: 'postgres',
-            instance: 'postgres',
-            database: REG_DB,
-            postgresUrl: pgEnv.appUrl,
-            repoId: '',
-          },
-          {
-            listRepos: () => directRegB.listRepos(),
-            openGraph: (cfg, displayRoot) => CodeGraph.openAttachedFromConfig(cfg, displayRoot),
-          }
-        );
-        ceilingRouter = cRouter;
+      // 4. Opening Repo 2 on `cRouter` exceeds `SPANNERCG_REPO_HANDLE_CEILING=2`
+      //    -> `evictIdle()` disposes LRU handle Repo 0 (`cCg0.destroy()`)!
+      const cCg2 = await cRouter.open(r2.repo);
+      const cStore2 = unwrapPgGraphStore(cCg2);
+      expect((cStore2 as unknown as { pool: Pool }).pool).toBe(sharedPool);
 
-        const r0 = await cRouter.resolve(REPOS[0].repoId);
-        const r1 = await cRouter.resolve(REPOS[1].repoId);
-        const r2 = await cRouter.resolve(REPOS[2].repoId);
-        if (!r0.ok || !r1.ok || !r2.ok) throw new Error('expected all 3 repos to resolve');
+      // Evicted LRU store handle (`cStore0`) is closed and rejects subsequent queries:
+      await expect(cStore0.getNodeAndEdgeCount()).rejects.toThrow(/is closed/);
 
-        // Open Repo 0 (oldest `lastUsed`) then Repo 1 -> fills ceiling (2 / 2)
-        const cCg0 = await cRouter.open(r0.repo);
-        await new Promise((r) => setTimeout(r, 15));
-        const cCg1 = await cRouter.open(r1.repo);
-        await new Promise((r) => setTimeout(r, 15));
-
-        const cStore0 = unwrapPgGraphStore(cCg0);
-        const cStore1 = unwrapPgGraphStore(cCg1);
-        expect((cStore0 as unknown as { pool: Pool }).pool).toBe(sharedPool);
-        expect((cStore1 as unknown as { pool: Pool }).pool).toBe(sharedPool);
-        expect((await cCg0.getStats()).nodeCount).toBeGreaterThan(0);
-        expect((await cCg1.getStats()).nodeCount).toBeGreaterThan(0);
-
-        // Opening Repo 2 exceeds `HANDLE_CEILING=2` -> evicts LRU handle Repo 0 (`cCg0.destroy()`)!
-        const cCg2 = await cRouter.open(r2.repo);
-        const cStore2 = unwrapPgGraphStore(cCg2);
-        expect((cStore2 as unknown as { pool: Pool }).pool).toBe(sharedPool);
-
-        // Evicted LRU store handle (`cStore0`) is closed and rejects subsequent queries:
-        await expect(cStore0.getNodeAndEdgeCount()).rejects.toThrow(/is closed/);
-
-        // Surviving 2 handles (`cCg1`, `cCg2`) + shared `pg.Pool` remain 100% healthy!
-        expect((sharedPool as unknown as { ended?: boolean }).ended).not.toBe(true);
-        expect(getActivePostgresPoolCount()).toBe(1);
-        expect((await cStore1.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
-        expect((await cStore2.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
-        expect((await cCg1.getStats()).nodeCount).toBeGreaterThan(0);
-        expect((await cCg2.getStats()).nodeCount).toBeGreaterThan(0);
-      } finally {
-        ceilingRouter?.closeAll();
-        if (savedCeiling === undefined) delete process.env.SPANNERCG_REPO_HANDLE_CEILING;
-        else process.env.SPANNERCG_REPO_HANDLE_CEILING = savedCeiling;
-        vi.resetModules();
-      }
+      // Surviving 2 handles (`cCg1`, `cCg2`) + shared `pg.Pool` remain 100% healthy!
+      expect((sharedPool as unknown as { ended?: boolean }).ended).not.toBe(true);
+      expect(getActivePostgresPoolCount()).toBe(1);
+      expect((await cStore1.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
+      expect((await cStore2.getNodeAndEdgeCount()).nodes).toBeGreaterThan(0);
+      expect((await cCg1.getStats()).nodeCount).toBeGreaterThan(0);
+      expect((await cCg2.getStats()).nodeCount).toBeGreaterThan(0);
 
       // 5. Refresh-driven handle replacement (`updated_at` bump) + `closeAll()` also
       //    keep the shared `pg.Pool` healthy for all remaining and re-opened repos!
-      const oldInvCg = routerCgs[1]!;
+      const oldInvCg = routerInvCg;
       const oldInvStore = unwrapPgGraphStore(oldInvCg);
       await directRegB.ensureRepo(REMOTE.repoId, { graphDatabase: REMOTE.db });
       await router!.listRepos(true);
@@ -584,10 +571,14 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
       if (refreshedInv.ok) {
         const newInvCg = await router!.open(refreshedInv.repo);
         expect(newInvCg).not.toBe(oldInvCg);
+        expect((unwrapPgGraphStore(newInvCg) as unknown as { pool: unknown }).pool).toBe(
+          sharedPool
+        );
         await expect(oldInvStore.getNodeAndEdgeCount()).rejects.toThrow(/is closed/);
         expect((await newInvCg.getStats()).nodeCount).toBeGreaterThan(0);
       }
 
+      cRouter.closeAll();
       expect((sharedPool as unknown as { ended?: boolean }).ended).not.toBe(true);
       expect(getActivePostgresPoolCount()).toBe(1);
 
@@ -605,6 +596,7 @@ describePg('multi-repo explore & shared pg.Pool tenancy over live PostgreSQL (RE
       for (const sym of REMOTE2.ownSymbols) expect(postEvictGw.content[0]!.text).toContain(sym);
       expect(fs.existsSync(egressLog)).toBe(false);
     } finally {
+      cRouter.closeAll();
       for (const g of directGraphs) {
         await g.close().catch(() => undefined);
       }
