@@ -502,8 +502,12 @@ export function asPostgresBackendError(err: unknown): SpannerBackendError {
         ? (err as unknown as { code: number }).code
         : undefined;
     const grpcCode = err.grpcCode ?? existingNumCode ?? classifyPostgresGrpcCode(sqlState);
+    const hasExtraProps =
+      ('cause' in err && err.cause !== undefined) ||
+      Array.isArray((err as unknown as { errors?: unknown }).errors);
 
     if (
+      !hasExtraProps &&
       cleanMsg === err.message &&
       err.grpcCode === grpcCode &&
       (grpcCode === undefined || (err as { code?: unknown }).code === grpcCode) &&
@@ -515,15 +519,24 @@ export function asPostgresBackendError(err: unknown): SpannerBackendError {
       return err;
     }
 
+    const redactedSelf = redactPostgresError(err);
     const recloned = new SpannerBackendError(cleanMsg, grpcCode);
-    if (typeof err.stack === 'string') {
-      recloned.stack = redactPostgresUrl(err.stack);
+    if (typeof redactedSelf.stack === 'string') {
+      recloned.stack = redactedSelf.stack;
     }
     if (grpcCode !== undefined) {
       Object.assign(recloned, { code: grpcCode });
     }
     if (sqlState) {
       Object.assign(recloned, { sqlState });
+    }
+    if ('cause' in redactedSelf && redactedSelf.cause !== undefined) {
+      Object.assign(recloned, { cause: redactedSelf.cause });
+    }
+    if (Array.isArray((redactedSelf as unknown as { errors?: unknown }).errors)) {
+      Object.assign(recloned, {
+        errors: (redactedSelf as unknown as { errors: Error[] }).errors,
+      });
     }
     return recloned;
   }
@@ -551,6 +564,14 @@ export function asPostgresBackendError(err: unknown): SpannerBackendError {
   }
   if (sqlState) {
     Object.assign(wrapped, { sqlState });
+  }
+  if ('cause' in redacted && redacted.cause !== undefined) {
+    Object.assign(wrapped, { cause: redacted.cause });
+  }
+  if (Array.isArray((redacted as unknown as { errors?: unknown }).errors)) {
+    Object.assign(wrapped, {
+      errors: (redacted as unknown as { errors: Error[] }).errors,
+    });
   }
   return wrapped;
 }

@@ -486,11 +486,13 @@ export function decomposePostgresPoolConfig(
     passwordField = () => cache.getPassword();
     authFingerprint = `cmd:${hashSecretMaterial(passwordCmd)}`;
   } else {
-    const queryPassword =
-      parsed.searchParams.get('password') ??
-      parsed.searchParams.get('passwd') ??
-      parsed.searchParams.get('pwd') ??
-      undefined;
+    let queryPassword: string | undefined;
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (/^(?:password|passwd|pwd)$/i.test(k)) {
+        queryPassword = v;
+        break;
+      }
+    }
     const staticPassword =
       parsed.password !== ''
         ? decodeURIComponent(parsed.password)

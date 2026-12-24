@@ -228,22 +228,39 @@ function hasSensitivePgQueryParam(querySlice: string): boolean {
   return false;
 }
 
+const BARE_HOST_PORT_OR_PATH_RE =
+  /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::\d+|\/[^\s"'>`)]*)/;
+
+const HOST_WITH_OPT_PORT_AND_PATH_RE =
+  /^(?:\/.*|(?:\[[0-9a-fA-F:]+\]|[^:/?#\s]+)(?::\d{1,5})?(?:\/.*)?)$/;
+
 function redactQueryPasswordsInUri(
   uri: string,
   opts?: { allowWhitespace?: boolean }
 ): string {
   // If `?password=` sits inside an unencoded userinfo secret before `@host`
-  // (i.e. `user:secret?password=x@host/db` with no `@` or `/` before `?`),
-  // leave `@host` intact so `redactPgUriRest` scrubs the entire userinfo.
+  // (including digit-leading secrets like `user:9secret?password=x@host:5432/db`,
+  // slash secrets like `user:secret/sub?password=x@host:5432/db`, or `@` secrets
+  // like `user:p@ss?password=x@host:5432/db`), leave `@host` intact so
+  // `redactPgUriRest` scrubs the entire userinfo first, after which a second
+  // `redactQueryPasswordsInUri` pass scrubs real query parameters.
   const qIdx = uri.indexOf('?');
   if (qIdx !== -1) {
     const beforeQuery = uri.slice(0, qIdx);
-    if (
-      !beforeQuery.includes('@') &&
-      !beforeQuery.includes('/') &&
-      /^[^:]+:[^0-9]/.test(beforeQuery)
-    ) {
-      return uri;
+    const lastAtInUri = uri.lastIndexOf('@');
+    if (lastAtInUri > qIdx) {
+      const hostAndPathBeforeQ = beforeQuery.includes('@')
+        ? beforeQuery.slice(beforeQuery.lastIndexOf('@') + 1)
+        : beforeQuery;
+      const afterLastAt = uri.slice(lastAtInUri + 1);
+      if (
+        !HOST_WITH_OPT_PORT_AND_PATH_RE.test(hostAndPathBeforeQ) ||
+        (!hostAndPathBeforeQ.includes('/') &&
+          !hostAndPathBeforeQ.includes(':') &&
+          BARE_HOST_PORT_OR_PATH_RE.test(afterLastAt))
+      ) {
+        return uri;
+      }
     }
   }
   // Pass A: fast literal match spanning `@` and `#` (and whitespace in single-URL mode) up to `&` or end.
@@ -277,9 +294,6 @@ function formatSafeParsedPostgresUrl(parsed: URL, dummyHost: boolean): string {
   const serialized = clone.toString();
   return dummyHost ? serialized.replace(`@${DUMMY_UNIX_HOST}`, '@') : serialized;
 }
-
-const BARE_HOST_PORT_OR_PATH_RE =
-  /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9._-]+)(?::\d+|\/[^\s"'>`)]*)/;
 
 /**
  * Scrub passwords and secret tokens from PostgreSQL URLs (including single-slash
@@ -332,7 +346,9 @@ export function redactPostgresUrl(input: string): string {
           }
         }
       }
-      const redactedUri = redactPgUriRest(scheme, redactQueryPasswordsInUri(inner));
+      const redactedUri = redactQueryPasswordsInUri(
+        redactPgUriRest(scheme, redactQueryPasswordsInUri(inner))
+      );
       return `${lead}${redactedUri}${suffix}`;
     }
   );
@@ -405,13 +421,6 @@ const PRESERVED_PG_ERROR_PROPS = [
   'port',
 ] as const;
 
-const REDACTED_STRING_ERROR_PROPS = new Set([
-  'detail',
-  'hint',
-  'where',
-  'internalQuery',
-]);
-
 const MAX_ERROR_CAUSE_DEPTH = 8;
 
 function redactPostgresErrorInternal(
@@ -460,10 +469,7 @@ function redactPostgresErrorInternal(
     for (const key of PRESERVED_PG_ERROR_PROPS) {
       const val = src[key];
       if (val !== undefined) {
-        dst[key] =
-          typeof val === 'string' && REDACTED_STRING_ERROR_PROPS.has(key)
-            ? redactPostgresUrl(val)
-            : val;
+        dst[key] = typeof val === 'string' ? redactPostgresUrl(val) : val;
       }
     }
     if ('cause' in src && src.cause !== undefined) {

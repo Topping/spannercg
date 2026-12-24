@@ -40,6 +40,7 @@ import {
 import {
   clampIndexedString,
   quotePgSchema,
+  redactPostgresUrl,
   renderPostgresRegistryDdl,
   stripNullBytes,
   stripNullBytesNullable,
@@ -312,7 +313,8 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     this.assertOpen();
     const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const cleanGraphDb = stripNullBytes(info.graphDatabase);
-    const cleanRemote = stripNullBytesNullable(info.gitRemote);
+    const rawRemote = stripNullBytesNullable(info.gitRemote);
+    const cleanRemote = rawRemote == null ? null : redactPostgresUrl(rawRemote);
     const cleanBranch = stripNullBytesNullable(info.defaultBranch);
 
     try {
@@ -366,7 +368,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     );
     return rows.map((r) => ({
       repo_id: r.repo_id,
-      git_remote: r.git_remote ?? null,
+      git_remote: r.git_remote == null ? null : redactPostgresUrl(r.git_remote),
       default_branch: r.default_branch ?? null,
       graph_database: r.graph_database,
       languages: Array.isArray(r.languages) ? r.languages : null,
@@ -419,10 +421,10 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       target_sha: r.target_sha,
       corpus_hash: r.corpus_hash ?? null,
       state: r.state,
-      stage_detail: r.stage_detail ?? null,
-      artifact_uri: r.artifact_uri ?? null,
+      stage_detail: r.stage_detail == null ? null : redactPostgresUrl(r.stage_detail),
+      artifact_uri: r.artifact_uri == null ? null : redactPostgresUrl(r.artifact_uri),
       error_stage: r.error_stage ?? null,
-      error_message: r.error_message ?? null,
+      error_message: r.error_message == null ? null : redactPostgresUrl(r.error_message),
       worker: r.worker ?? null,
       heartbeat_at: r.heartbeat_at == null ? null : String(r.heartbeat_at),
       created_at: String(r.created_at),
@@ -449,7 +451,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       at_time: String(r.at_time),
       from_state: r.from_state ?? null,
       to_state: r.to_state,
-      detail: r.detail ?? null,
+      detail: r.detail == null ? null : redactPostgresUrl(r.detail),
     }));
   }
 
@@ -1195,7 +1197,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     if (!r) return null;
     return {
       repo_id: r.repo_id,
-      git_remote: r.git_remote ?? null,
+      git_remote: r.git_remote == null ? null : redactPostgresUrl(r.git_remote),
       default_branch: r.default_branch ?? null,
       graph_database: r.graph_database,
       languages: Array.isArray(r.languages) ? r.languages : null,
