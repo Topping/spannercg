@@ -117,11 +117,51 @@ describePg('job ledger against live PostgreSQL', () => {
         expect(c3.handle.epoch).toBe(1);
       }
 
-      // (d) Persist >2,000 planned files across 2 UNNEST chunks, plus empty-plan no-op, then transition.
+      // (d) Persist >2,000 planned files across 2 UNNEST chunks (including an unindexed >2,500-byte
+      // file path that MUST round-trip lossless without silent byte truncation!), plus empty-plan no-op.
       expect(await ledger.persistPlannedFiles(fullH1, [])).toBe(true);
-      const bigPlan = Array.from({ length: 2_150 }, (_, i) => `src/file_${String(i).padStart(4, '0')}.ts`);
+      const veryLongUnindexedPath = `packages/${'deep_module_'.repeat(230)}index.ts`;
+      expect(Buffer.byteLength(veryLongUnindexedPath, 'utf8')).toBeGreaterThan(2_500);
+      const bigPlan = [
+        ...Array.from({ length: 2_149 }, (_, i) => `src/file_${String(i).padStart(4, '0')}.ts`),
+        veryLongUnindexedPath,
+      ];
       expect(await ledger.persistPlannedFiles(fullH1, bigPlan)).toBe(true);
       expect(await ledger.transition(fullH1, 'PENDING', 'PUSH_GRAPH', 'planned 2150')).toBe(true);
+
+      // (d2) CRITICAL LOCK-COMPATIBILITY TEST (FOR NO KEY UPDATE vs FOR KEY SHARE):
+      // Hold an uncommitted child `symbol_defs` INSERT transaction open (acquiring `FOR KEY SHARE`
+      // on `repos(repo_id)`), and prove BOTH `ledger.heartbeat()` AND a rival `ledger.claim()`
+      // return immediately without blocking on the open child FK insert!
+      const lockCheckSchema = quoteTestSchema(toPgRegistrySchema(regSlug));
+      const lockPool = createScopedPgPool(pgEnv.appUrl, { max: 2 });
+      const fkClient = await lockPool.connect();
+      try {
+        await fkClient.query('BEGIN');
+        await fkClient.query(
+          `INSERT INTO ${lockCheckSchema}.symbol_defs (
+             repo_id, file_path, symbol_hash, symbol_norm, symbol_full, node_id, kind
+           )
+           VALUES ($1, 'src/inflight.ts', $2::bytea, 'ts:ok:inflight', 'scip-ts inflight', 'fn:1', 'function')`,
+          [REPO, Buffer.alloc(32, 0xab)]
+        );
+
+        const tLock0 = Date.now();
+        expect(await ledger.heartbeat(fullH1)).toBe(true);
+        const rivalDuringChildInsert = await ledger.claim({
+          repoId: REPO,
+          jobId: newJobId(),
+          kind: 'sync',
+          targetSha: 'sha-rival',
+          artifactCarried: true,
+        });
+        expect(rivalDuringChildInsert).toEqual({ claimed: false, reason: 'writer-active' });
+        expect(Date.now() - tLock0).toBeLessThan(2_000);
+      } finally {
+        await fkClient.query('ROLLBACK').catch(() => undefined);
+        fkClient.release();
+        await lockPool.end();
+      }
 
       // (e) Heartbeat expires against PostgreSQL server clock -> successor takes over,
       // marks old job ABANDONED, and receives all 2,150 planned files in exact seq order.
@@ -278,6 +318,51 @@ describePg('job ledger against live PostgreSQL', () => {
       expect(postGcIds.has(fullH1.jobId)).toBe(false);
       expect(postGcIds.has(h2.jobId)).toBe(true);
       expect(await store.getJobEvents(REPO, fullH1.jobId)).toEqual([]);
+
+      // (l) Reusing a completed/terminal jobId (`h2.jobId`) MUST reject with ALREADY_EXISTS
+      // (`.code === 6, .grpcCode === 6, .sqlState === '23505'`) and preserve `h2`'s audit trail intact!
+      const h2EventsBefore = await store.getJobEvents(REPO, h2.jobId);
+      expect(h2EventsBefore.length).toBeGreaterThanOrEqual(4);
+      await expect(
+        ledger.claim({
+          repoId: REPO,
+          jobId: h2.jobId,
+          kind: 'sync',
+          targetSha: 'sha-dup',
+          artifactCarried: true,
+        })
+      ).rejects.toMatchObject({
+        code: 6,
+        grpcCode: 6,
+        sqlState: '23505',
+      });
+      expect(await store.getJobEvents(REPO, h2.jobId)).toEqual(h2EventsBefore);
+
+      // (m) Explicit sub-second `ttlMs` (`150ms`) passes through unclamped (`handle.ttlMs === 150`)
+      // and allows fast stale takeover after `220ms`!
+      const fastLedger = new JobLedger(store, 150);
+      const cFast1 = await fastLedger.claim({
+        repoId: REPO,
+        jobId: newJobId(),
+        kind: 'sync',
+        targetSha: 'sha-fast-1',
+        artifactCarried: true,
+      });
+      expect(cFast1.claimed).toBe(true);
+      if (!cFast1.claimed) throw new Error('expected cFast1');
+      expect(cFast1.handle.ttlMs).toBe(150);
+      await sleep(230);
+      const cFast2 = await fastLedger.claim({
+        repoId: REPO,
+        jobId: newJobId(),
+        kind: 'sync',
+        targetSha: 'sha-fast-2',
+        artifactCarried: true,
+      });
+      expect(cFast2.claimed).toBe(true);
+      if (cFast2.claimed) {
+        await fastLedger.fail(cFast2.handle, { stage: 'PENDING', message: 'fast-done' });
+      }
     } finally {
       await store.dropDatabase().catch(() => undefined);
       await store.close().catch(() => undefined);

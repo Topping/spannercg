@@ -20,8 +20,8 @@ All high-level orchestrators (`src/index.ts`, `src/db/spanner-push*.ts`, `src/db
    - Backed at compile time by `PostgresRegistryStore implements PublicSurface<RegistryStore>`.
 4. **Job Ledger Seam (`src/registry/job-ledger.ts`):**
    - **Refinement over Feasibility Study §3 #6:** `JobLedger` issues GoogleSQL (`CURRENT_TIMESTAMP()`, `TIMESTAMP_DIFF(..., MILLISECOND)`) and relies on Spanner's implicit wound-wait read locks (`SELECT` without `FOR UPDATE`). Do **not** regex-rewrite GoogleSQL inside `runTransaction()`.
-   - Instead, `PostgresRegistryStore` exposes an optional symbol/property `readonly postgresJobLedger: PostgresJobLedger`, and `JobLedger`'s 6 public methods (`claim`, `recordPlan`, `heartbeat`, `setStage`, `complete`, `fail`) delegate in 1 line each when present.
-   - `PostgresJobLedger` executes native PostgreSQL transactions (`BEGIN` -> `SELECT ... FROM "<reg>".repos WHERE repo_id = $1 FOR UPDATE` -> `EXTRACT(EPOCH FROM (clock_timestamp() - heartbeat_at)) * 1000` -> `COMMIT`), giving deterministic single-writer fencing with zero SQL-transpilation fragility.
+   - Instead, `PostgresRegistryStore` exposes an optional symbol/property `readonly postgresJobLedger: PostgresJobLedger`, and `JobLedger`'s 7 public methods (`claim`, `fastForwardEpoch`, `transition`, `heartbeat`, `persistPlannedFiles`, `fail`, `commitPoint`) delegate in 1 line each when present.
+   - `PostgresJobLedger` executes native PostgreSQL transactions (`BEGIN` -> `SELECT ... FROM "<reg>".repos WHERE repo_id = $1 FOR NO KEY UPDATE` -> `EXTRACT(EPOCH FROM (clock_timestamp() - heartbeat_at)) * 1000` -> `COMMIT`), giving deterministic single-writer fencing without blocking `FOR KEY SHARE` foreign-key locks from concurrent `pushFileBundles` child inserts, and with zero SQL-transpilation fragility.
 
 ---
 

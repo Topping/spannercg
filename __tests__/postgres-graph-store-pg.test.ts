@@ -415,7 +415,7 @@ describePg('Phase 1B PostgresGraphStore & SpannerStore seam integration against 
         store.putFileContents([
           { path: 'src/unindexed-orphan.ts', content: 'orphan', contentHash: 'h_orphan' },
         ])
-      ).rejects.toMatchObject({ code: '23503' });
+      ).rejects.toMatchObject({ sqlState: '23503' });
 
       // Missing schema/table (42P01) on `file_contents` degrades cleanly on both read and write
       const uncreatedStore = SpannerStore.open(pgCfg('uncreated-fc'));

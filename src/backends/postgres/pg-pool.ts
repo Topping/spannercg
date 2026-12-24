@@ -101,7 +101,8 @@ export interface PgTransactionOptions {
  */
 export function isInvalidPasswordError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
+  const e = err as { sqlState?: unknown; code?: unknown };
+  const code = typeof e.sqlState === 'string' && e.sqlState ? e.sqlState : e.code;
   return code === '28P01' || code === '28000';
 }
 

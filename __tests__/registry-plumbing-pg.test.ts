@@ -143,6 +143,8 @@ describePg('registry plumbing: CAS, guarded stamp & catalog lifecycle (PostgreSQ
 
       await reg.ensureRepo('acme/payments', {
         graphDatabase: 'cg-acme-payments-v2',
+        gitRemote: 'https://github.com/acme/SHOULD-NOT-OVERWRITE.git',
+        defaultBranch: 'should-not-overwrite',
       });
 
       const afterEnsure = await reg.getRepo('acme/payments');
@@ -154,9 +156,21 @@ describePg('registry plumbing: CAS, guarded stamp & catalog lifecycle (PostgreSQ
       expect(afterEnsure!.artifact_policy).toBe('required');
       expect(await reg.getRepoHeadSha('acme/payments')).toBe('1122334455667788');
 
-      // listRepos orders newest updated_at first
+      // Re-ensureRepo on a repo registered with null git_remote/default_branch ALSO updates
+      // ONLY graph_database & updated_at (exact parity with upstream RegistryStore.ensureRepo)!
+      await reg.ensureRepo('acme/billing', {
+        graphDatabase: 'cg-acme-billing-v2',
+        gitRemote: 'https://github.com/acme/billing.git',
+        defaultBranch: 'develop',
+      });
+      const billingAfterEnsure = await reg.getRepo('acme/billing');
+      expect(billingAfterEnsure!.graph_database).toBe('cg-acme-billing-v2');
+      expect(billingAfterEnsure!.git_remote).toBeNull();
+      expect(billingAfterEnsure!.default_branch).toBeNull();
+
+      // listRepos orders newest updated_at first (billing was just touched after payments)
       const listed = await reg.listRepos();
-      expect(listed.map((r) => r.repo_id)).toEqual(['acme/payments', 'acme/billing']);
+      expect(listed.map((r) => r.repo_id)).toEqual(['acme/billing', 'acme/payments']);
 
       // Seed symbol rows in both repos and verify countRepoData + purgeRepo isolation
       const mkHash = (label: string) => Buffer.from(label.padEnd(32, '0').slice(0, 32), 'utf8');
@@ -195,6 +209,12 @@ describePg('registry plumbing: CAS, guarded stamp & catalog lifecycle (PostgreSQ
         'acme/billing',
         [
           {
+            path: 'src/z_last.ts',
+            fingerprint: 'fp-bill-z',
+            defs: [],
+            refs: [],
+          },
+          {
             path: 'src/bill.ts',
             fingerprint: 'fp-bill-1',
             defs: [
@@ -208,10 +228,23 @@ describePg('registry plumbing: CAS, guarded stamp & catalog lifecycle (PostgreSQ
             ],
             refs: [],
           },
+          {
+            path: 'src/A_upper.ts',
+            fingerprint: 'fp-bill-A',
+            defs: [],
+            refs: [],
+          },
         ],
         [],
         { defKeys: new Map(), refKeys: new Map() }
       );
+
+      // getRegistryFiles returns paths in deterministic COLLATE "C" ascending order
+      expect([...(await reg.getRegistryFiles('acme/billing')).keys()]).toEqual([
+        'src/A_upper.ts',
+        'src/bill.ts',
+        'src/z_last.ts',
+      ]);
 
       expect(await reg.countRepoData('acme/payments')).toEqual({
         files: 1,
@@ -244,7 +277,7 @@ describePg('registry plumbing: CAS, guarded stamp & catalog lifecycle (PostgreSQ
       // Neighbor repo acme/billing remains 100% intact!
       expect(await reg.getRepo('acme/billing')).not.toBeNull();
       expect(await reg.countRepoData('acme/billing')).toEqual({
-        files: 1,
+        files: 3,
         defs: 1,
         refs: 0,
         jobs: 0,

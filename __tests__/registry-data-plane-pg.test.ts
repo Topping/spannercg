@@ -19,6 +19,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CodeGraph } from '../src/index';
+import { SpannerBackendError } from '../src/errors';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import {
   PENDING_RECEIPT_FINGERPRINT,
@@ -407,19 +408,40 @@ describePg('registry data plane against live PostgreSQL (invariant-1 suite)', ()
         jobs: 0,
       });
 
-      // 4. `beforeRequest` self-fence abort propagates caller's exact error without writing
-      await expect(
-        store.pushFileBundles(
+      // 4. `beforeRequest` self-fence abort propagates caller's EXACT error reference & class untouched!
+      class CustomFenceAbortError extends Error {
+        readonly fenceEpoch = 42;
+      }
+      const exactFenceErr = new CustomFenceAbortError('self-fence: taken over');
+      let caughtFenceErr: unknown;
+      try {
+        await store.pushFileBundles(
           'org/oversized',
           [{ path: 'fenced.go', fingerprint: 'fp-fenced', defs: [], refs: [] }],
           [],
           { defKeys: new Map(), refKeys: new Map() },
           async () => {
-            throw new Error('self-fence: taken over');
+            throw exactFenceErr;
           }
-        )
-      ).rejects.toThrow('self-fence: taken over');
+        );
+      } catch (err) {
+        caughtFenceErr = err;
+      }
+      expect(caughtFenceErr).toBe(exactFenceErr);
+      expect(caughtFenceErr).toBeInstanceOf(CustomFenceAbortError);
+      expect(caughtFenceErr).not.toBeInstanceOf(SpannerBackendError);
       expect((await store.getRegistryFiles('org/oversized')).has('fenced.go')).toBe(false);
+
+      // 4b. Oversized (>2,000-byte) indexed file_path PK rejects loudly instead of silently truncating keys
+      const overlongPath = `pkg/${'nested_dir_'.repeat(200)}file.go`;
+      await expect(
+        store.pushFileBundles(
+          'org/oversized',
+          [{ path: overlongPath, fingerprint: 'fp-long', defs: [], refs: [] }],
+          [],
+          { defKeys: new Map(), refKeys: new Map() }
+        )
+      ).rejects.toThrow(/exceeds 2000-byte B-tree key limit/);
 
       // 5. Concurrent multi-repo + intra-batch duplicate-PK idempotent batch writes
       delete process.env.SPANNERCG_REGISTRY_MAX_GROUP_MODS;

@@ -346,6 +346,8 @@ export function redactPostgresUrl(input: string): string {
 
 const PRESERVED_PG_ERROR_PROPS = [
   'code',
+  'sqlState',
+  'grpcCode',
   'severity',
   'detail',
   'hint',

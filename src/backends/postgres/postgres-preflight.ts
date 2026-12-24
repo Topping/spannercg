@@ -8,10 +8,14 @@
  *      (exercising TLS + `SPANNERCG_POSTGRES_PASSWORD_CMD` dynamic auth).
  *   2. Verifies TCP/TLS/auth connectivity and PostgreSQL 18+ server version
  *      (`server_version_num >= 180000`).
- *   3. Checks whether the target per-repo graph schema (`cg-<slug>`) already
- *      exists and holds a stamped `project_metadata.schema_version` row.
- *   4. Classifies PostgreSQL `SQLSTATE` and socket errors into redacted,
- *      actionable operator guidance without ever leaking credentials.
+ *   3. Validates explicit `database` schema names against `quotePgSchema` and
+ *      probes physical schema existence via `to_regnamespace($1)` +
+ *      `has_schema_privilege(current_user, $1, 'USAGE')` (unlike
+ *      `information_schema.schemata`, which hides unprivileged schemas!) plus
+ *      `project_metadata.schema_version` presence on graph schemas.
+ *   4. Classifies PostgreSQL `SQLSTATE` (`sqlState` / `code`) and socket errors
+ *      into redacted, actionable operator guidance (including `28000` TLS /
+ *      `rds.force_ssl=1` guidance) without ever leaking credentials.
  */
 
 import {
@@ -24,12 +28,18 @@ import type { SpannerBackendConfig } from '../../db/spanner-config';
 import type { SpannerPreflightResult } from '../../db/spanner-preflight';
 import {
   PG_GRAPH_SCHEMA_RE,
+  PG_REGISTRY_SCHEMA_RE,
   quotePgSchema,
   redactPostgresError,
   redactPostgresUrl,
+  toPgRegistrySchema,
 } from './pg-ident';
 import { getSharedPostgresPool, type QueryResultRow } from './pg-pool';
-import { classifyPostgresGrpcCode, isPgUndefinedTableError } from './postgres-graph-store';
+import {
+  classifyPostgresGrpcCode,
+  extractPgSqlState,
+  isPgUndefinedTableError,
+} from './postgres-graph-store';
 
 export const MIN_PG_SERVER_VERSION_NUM = 180_000;
 
@@ -45,15 +55,18 @@ export interface PostgresPreflightOptions {
   readonly pool?: PgPreflightQueryClient;
 }
 
+const PG_TLS_REQUIRED_MSG_RE =
+  /no encryption|SSL off|SSL.*required|must use SSL|pg_hba\.conf.*SSL|encryption is required/i;
+
 /**
  * Return an actionable, credential-redacted remediation hint when `err` is a
- * PostgreSQL authentication or `SPANNERCG_POSTGRES_PASSWORD_CMD` token failure,
- * or `null` when `err` is not a PostgreSQL auth failure.
+ * PostgreSQL authentication, TLS-required (`28000` `no encryption`), or
+ * `SPANNERCG_POSTGRES_PASSWORD_CMD` token failure, or `null` when `err` is not
+ * a PostgreSQL auth/handshake failure.
  */
 export function postgresAuthErrorHint(err: unknown): string | null {
   if (!err || (typeof err !== 'object' && typeof err !== 'string')) return null;
-  const rawCode =
-    typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+  const sqlState = typeof err === 'object' ? extractPgSqlState(err) : undefined;
   const rawMsg =
     err instanceof Error
       ? err.message
@@ -69,13 +82,21 @@ export function postgresAuthErrorHint(err: unknown): string | null {
     );
   }
 
+  if (PG_TLS_REQUIRED_MSG_RE.test(cleanMsg)) {
+    return (
+      `PostgreSQL server rejected unencrypted connection (${cleanMsg}). ` +
+      'Configure TLS by adding `?sslmode=require` (or `?sslmode=verify-full` with `PGSSLROOTCERT` for AWS RDS) to SPANNERCG_POSTGRES_URL, then retry.'
+    );
+  }
+
   if (
-    rawCode === '28P01' ||
-    rawCode === '28000' ||
+    sqlState === '28P01' ||
+    sqlState === '28000' ||
     /password authentication failed for user|PAM authentication failed/i.test(cleanMsg)
   ) {
     return (
-      'PostgreSQL authentication failed. Verify the username and password in SPANNERCG_POSTGRES_URL / PGPASSWORD ' +
+      `PostgreSQL authentication failed (${cleanMsg}). ` +
+      'Verify the username and password in SPANNERCG_POSTGRES_URL / PGPASSWORD ' +
       '(or verify SPANNERCG_POSTGRES_PASSWORD_CMD if using AWS RDS IAM authentication), then retry.'
     );
   }
@@ -95,33 +116,36 @@ export function classifyPostgresPreflightError(
   if (authHint) return authHint;
 
   const redacted = redactPostgresError(err);
-  const rawCode =
-    (redacted as { code?: unknown }).code ??
-    (err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined);
+  const sqlState = extractPgSqlState(redacted) ?? extractPgSqlState(err);
+  const numCode =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'number'
+      ? (err as { code: number }).code
+      : undefined;
   const grpcCode =
     (err && typeof err === 'object' ? (err as { grpcCode?: number }).grpcCode : undefined) ??
-    classifyPostgresGrpcCode(rawCode);
+    numCode ??
+    classifyPostgresGrpcCode(sqlState);
   const label = cfg ? formatSpannerBackendLabel(cfg) : 'postgres';
 
   if (err instanceof SpannerConfigError) {
     return `PostgreSQL configuration error: ${redacted.message}`;
   }
 
-  if (rawCode === '3D000') {
+  if (sqlState === '3D000') {
     return (
       `PostgreSQL database on ${label} does not exist (${redacted.message}). ` +
       'Create the target database first (for example `CREATE DATABASE spannercg;`), then retry.'
     );
   }
 
-  if (rawCode === '42501' || grpcCode === 7) {
+  if (sqlState === '42501' || grpcCode === 7) {
     return (
       `Insufficient PostgreSQL privileges on ${label} (${redacted.message}). ` +
       'Writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>`; read-only attached users require schema USAGE and table read privileges.'
     );
   }
 
-  if (rawCode === '57014' || rawCode === 'ETIMEDOUT' || grpcCode === 4) {
+  if (sqlState === '57014' || sqlState === 'ETIMEDOUT' || grpcCode === 4) {
     return (
       `PostgreSQL (${label}) timed out while responding (${redacted.message}). ` +
       'Nothing was corrupted — check server load, network security groups, or pooler health, then re-run.'
@@ -145,7 +169,8 @@ export function classifyPostgresPreflightError(
 
 /**
  * Run non-throwing PostgreSQL preflight checks (connectivity, PG 18+ version
- * floor, and target graph schema presence). Never throws — failures land in `.error`.
+ * floor, strict target schema validation, physical schema existence, `USAGE`
+ * privilege, and graph stamp presence). Never throws — failures land in `.error`.
  */
 export async function preflightPostgres(
   cfg: SpannerBackendConfig & { postgresUrl?: string },
@@ -162,6 +187,31 @@ export async function preflightPostgres(
 
   if (env.SPANNERCG_SKIP_SPANNER_PREFLIGHT === '1') {
     return { ...out, checked: false, ok: true };
+  }
+
+  const rawDb = typeof cfg.database === 'string' ? cfg.database.trim() : '';
+  let targetSchema: string | null = null;
+  let quotedSchema: string | null = null;
+  let isGraphSchema = false;
+
+  if (rawDb) {
+    try {
+      if (PG_GRAPH_SCHEMA_RE.test(rawDb)) {
+        targetSchema = rawDb;
+        quotedSchema = quotePgSchema(targetSchema);
+        isGraphSchema = true;
+      } else if (PG_REGISTRY_SCHEMA_RE.test(rawDb)) {
+        targetSchema = toPgRegistrySchema(rawDb);
+        quotedSchema = quotePgSchema(targetSchema);
+      } else {
+        // Trigger canonical `quotePgSchema` validation failure wrapped as SpannerConfigError.
+        quotePgSchema(rawDb);
+      }
+    } catch (schemaErr) {
+      const msg = schemaErr instanceof Error ? schemaErr.message : String(schemaErr);
+      out.error = classifyPostgresPreflightError(new SpannerConfigError(msg), cfg);
+      return out;
+    }
   }
 
   let pool: PgPreflightQueryClient;
@@ -194,34 +244,51 @@ export async function preflightPostgres(
       return out;
     }
 
-    const dbSchema = typeof cfg.database === 'string' ? cfg.database.trim() : '';
-    if (dbSchema && PG_GRAPH_SCHEMA_RE.test(dbSchema)) {
-      const schemaRes = await pool.query<{ one: number }>(
-        `SELECT 1 AS one
-         FROM information_schema.schemata
-         WHERE schema_name = $1
-         LIMIT 1`,
-        [dbSchema]
+    if (targetSchema && quotedSchema) {
+      // `to_regnamespace($1)` checks physical `pg_namespace` presence regardless
+      // of role privileges (whereas `information_schema.schemata` hides schemas
+      // the caller lacks privileges on!).
+      const nsRes = await pool.query<{
+        ns: string | null;
+        has_usage: boolean | null;
+      }>(
+        `SELECT to_regnamespace($1)::text AS ns,
+                CASE
+                  WHEN to_regnamespace($1) IS NULL THEN NULL
+                  ELSE has_schema_privilege(current_user, $1, 'USAGE')
+                END AS has_usage`,
+        [targetSchema]
       );
-      const schemaExists = schemaRes.rows.length > 0;
+      const nsRow = nsRes.rows[0];
+      const schemaExists = nsRow?.ns != null;
       out.databaseExists = schemaExists;
 
       if (schemaExists) {
-        const quotedSchema = quotePgSchema(dbSchema);
-        try {
-          const metaRes = await pool.query<{ value: string }>(
-            `SELECT value
-             FROM ${quotedSchema}.project_metadata
-             WHERE key = 'schema_version'
-             LIMIT 1`
+        if (nsRow?.has_usage === false) {
+          const permErr = Object.assign(
+            new Error(`permission denied for schema "${targetSchema}"`),
+            { code: '42501', sqlState: '42501' }
           );
-          out.hasGraph = metaRes.rows.length > 0 && metaRes.rows[0]?.value != null;
-        } catch (metaErr) {
-          if (isPgUndefinedTableError(metaErr)) {
-            out.hasGraph = false;
-          } else {
-            out.error = classifyPostgresPreflightError(metaErr, cfg);
-            return out;
+          out.error = classifyPostgresPreflightError(permErr, cfg);
+          return out;
+        }
+
+        if (isGraphSchema) {
+          try {
+            const metaRes = await pool.query<{ value: string }>(
+              `SELECT value
+               FROM ${quotedSchema}.project_metadata
+               WHERE key = 'schema_version'
+               LIMIT 1`
+            );
+            out.hasGraph = metaRes.rows.length > 0 && metaRes.rows[0]?.value != null;
+          } catch (metaErr) {
+            if (isPgUndefinedTableError(metaErr)) {
+              out.hasGraph = false;
+            } else {
+              out.error = classifyPostgresPreflightError(metaErr, cfg);
+              return out;
+            }
           }
         }
       }

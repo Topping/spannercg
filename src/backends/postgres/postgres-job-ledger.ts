@@ -5,9 +5,12 @@
  * heartbeat expiry, stale lease takeover + planned-file healing, predicated
  * stage transitions, guarded terminal commit point, and 90-day opportunistic
  * terminal job GC (`REQ-PAR-06`, `REQ-AWS-02`, `REQ-SEC-01`, `REQ-SEC-02`):
- *   - Uses explicit `BEGIN ... COMMIT` transactions with `SELECT ... FOR UPDATE`
- *     in deterministic `repos -> index_jobs` lock order so concurrent claims,
- *     heartbeats, and transitions never deadlock or race.
+ *   - Uses explicit `BEGIN ... COMMIT` transactions with
+ *     `SELECT ... FOR NO KEY UPDATE` in deterministic `repos -> index_jobs`
+ *     lock order so concurrent claims, heartbeats, and transitions serialize
+ *     against rival writers while NEVER blocking or being blocked by
+ *     `FOR KEY SHARE` foreign-key locks from concurrent `pushFileBundles`
+ *     child inserts (`symbol_defs`, `symbol_refs`, `registry_files`).
  *   - Evaluates heartbeat age exclusively via PostgreSQL server clock
  *     (`EXTRACT(EPOCH FROM (clock_timestamp() - heartbeat_at)) * 1000`) so
  *     client clock skew across CI runners can never corrupt lease takeover.
@@ -16,6 +19,7 @@
  */
 
 import * as os from 'node:os';
+import { SpannerBackendError } from '../../errors';
 import {
   DEFAULT_JOB_TTL_MS,
   type ClaimResult,
@@ -23,7 +27,6 @@ import {
   type JobLedger,
 } from '../../registry/job-ledger';
 import {
-  clampIndexedString,
   redactPostgresUrl,
   stripNullBytes,
   stripNullBytesNullable,
@@ -83,6 +86,25 @@ interface PgPlannedFileEntry {
   filePath: string;
 }
 
+/**
+ * Strip embedded NUL bytes and enforce a strict UTF-8 byte ceiling on indexed
+ * PostgreSQL registry primary/lookup keys without ever silently truncating keys.
+ */
+export function validatePgRegistryKey(
+  raw: string,
+  label: string,
+  maxBytes: number
+): string {
+  const clean = stripNullBytes(raw);
+  const byteLen = Buffer.byteLength(clean, 'utf8');
+  if (byteLen > maxBytes) {
+    throw new SpannerBackendError(
+      `PostgreSQL registry ${label} exceeds ${maxBytes}-byte B-tree key limit (${byteLen} UTF-8 bytes).`
+    );
+  }
+  return clean;
+}
+
 export function resolvePgJobRetentionMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.SPANNERCG_PG_JOB_RETENTION_MS?.trim();
   if (raw) {
@@ -103,20 +125,25 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     private readonly quotedSchema: string,
     ttlMs?: number
   ) {
-    const resolvedTtl =
-      ttlMs ?? Number(process.env.SPANNERCG_JOB_TTL_MS ?? DEFAULT_JOB_TTL_MS);
-    this.ttlMs = Math.max(
-      1_000,
-      Number.isFinite(resolvedTtl) ? Math.trunc(resolvedTtl) : DEFAULT_JOB_TTL_MS
-    );
+    if (ttlMs !== undefined) {
+      this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.max(1, Math.trunc(ttlMs)) : DEFAULT_JOB_TTL_MS;
+    } else {
+      const envVal = Number(process.env.SPANNERCG_JOB_TTL_MS ?? DEFAULT_JOB_TTL_MS);
+      this.ttlMs = Math.max(
+        5_000,
+        Number.isFinite(envVal) ? Math.trunc(envVal) : DEFAULT_JOB_TTL_MS
+      );
+    }
   }
 
   /**
-   * Return a lightweight ledger view bound to `ttlMs` so `new JobLedger(store, customTtl)`
-   * forwards caller-configured lease durations without mutating shared store state.
+   * Return a lightweight ledger view bound to `ttlMs` (honoring explicit
+   * positive sub-second TTLs) so `new JobLedger(store, customTtl)` forwards
+   * caller-configured lease durations without mutating shared store state.
    */
   withTtl(ttlMs: number): PostgresJobLedger {
-    const normalized = Math.max(1_000, Math.trunc(ttlMs));
+    const normalized =
+      Number.isFinite(ttlMs) && ttlMs > 0 ? Math.max(1, Math.trunc(ttlMs)) : this.ttlMs;
     if (normalized === this.ttlMs) return this;
     return new PostgresJobLedger(this.pool, this.schemaName, this.quotedSchema, normalized);
   }
@@ -141,8 +168,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     mutate: (tx: PgTransactionClient, row: PgPredicatedRow) => Promise<void>
   ): Promise<boolean> {
     const expected = Array.isArray(expectState) ? expectState : [expectState];
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
 
     try {
       return await withPgTransientRetry(() =>
@@ -156,7 +183,7 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
              FROM ${this.quotedSchema}.repos r
              JOIN ${this.quotedSchema}.index_jobs j ON j.repo_id = r.repo_id
              WHERE r.repo_id = $1 AND j.job_id = $2
-             FOR UPDATE OF r, j`,
+             FOR NO KEY UPDATE OF r, j`,
             [cleanRepoId, cleanJobId]
           );
           const row = res.rows[0];
@@ -186,8 +213,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     artifactUri?: string;
     corpusHash?: string;
   }): Promise<ClaimResult> {
-    const cleanRepoId = clampIndexedString(opts.repoId, 400);
-    const cleanJobId = clampIndexedString(opts.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(opts.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(opts.jobId, 'job_id', 400);
     const cleanKind = stripNullBytes(opts.kind);
     const cleanTargetSha = opts.targetSha ? stripNullBytes(opts.targetSha) : '';
     const cleanCorpusHash = stripNullBytesNullable(opts.corpusHash);
@@ -206,7 +233,7 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
             `SELECT writer_epoch, active_job_id, head_sha, artifact_policy
              FROM ${this.quotedSchema}.repos
              WHERE repo_id = $1
-             FOR UPDATE`,
+             FOR NO KEY UPDATE`,
             [cleanRepoId]
           );
           const repo = repoRes.rows[0];
@@ -233,7 +260,7 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
                       END AS age_ms
                FROM ${this.quotedSchema}.index_jobs
                WHERE repo_id = $1 AND job_id = $2
-               FOR UPDATE`,
+               FOR NO KEY UPDATE`,
               [cleanRepoId, activeJobId]
             );
             const active = jobRes.rows[0];
@@ -311,16 +338,10 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
 
           const epoch = Number(repo.writer_epoch) + 1;
 
-          // Clear any prior child rows if a terminal job_id is ever re-claimed, then upsert job row.
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.job_planned_files WHERE repo_id = $1 AND job_id = $2`,
-            [cleanRepoId, cleanJobId]
-          );
-          await tx.query(
-            `DELETE FROM ${this.quotedSchema}.job_events WHERE repo_id = $1 AND job_id = $2`,
-            [cleanRepoId, cleanJobId]
-          );
-
+          // Plain INSERT (no upsert, no deleting prior audit trail): reusing an
+          // already-completed/abandoned jobId raises SQLSTATE 23505 -> gRPC 6
+          // (ALREADY_EXISTS), matching upstream JobLedger.claim() and preserving
+          // prior job_events / job_planned_files history intact.
           await tx.query(
             `INSERT INTO ${this.quotedSchema}.index_jobs (
                repo_id, job_id, epoch, kind, target_sha, corpus_hash,
@@ -331,22 +352,7 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
                $1, $2, $3, $4, $5, $6,
                'PENDING', NULL, $7, NULL, NULL,
                NULL, $8, clock_timestamp(), clock_timestamp(), NULL
-             )
-             ON CONFLICT (repo_id, job_id) DO UPDATE SET
-               epoch = EXCLUDED.epoch,
-               kind = EXCLUDED.kind,
-               target_sha = EXCLUDED.target_sha,
-               corpus_hash = EXCLUDED.corpus_hash,
-               state = EXCLUDED.state,
-               stage_detail = NULL,
-               artifact_uri = EXCLUDED.artifact_uri,
-               error_stage = NULL,
-               error_message = NULL,
-               log_uri = NULL,
-               worker = EXCLUDED.worker,
-               heartbeat_at = clock_timestamp(),
-               created_at = clock_timestamp(),
-               finished_at = NULL`,
+             )`,
             [
               cleanRepoId,
               cleanJobId,
@@ -397,8 +403,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
 
   async fastForwardEpoch(handle: JobHandle, toEpoch: number): Promise<boolean> {
     if (toEpoch <= handle.epoch) return true;
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
     const targetEpoch = Math.trunc(toEpoch);
     const priorEpoch = handle.epoch;
 
@@ -441,8 +447,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     to: string,
     detail?: string
   ): Promise<boolean> {
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
     const cleanTo = stripNullBytes(to);
     const cleanDetail = detail !== undefined ? redactPostgresUrl(stripNullBytes(detail)) : null;
 
@@ -465,8 +471,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
   }
 
   async heartbeat(handle: JobHandle): Promise<boolean> {
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
 
     return this.predicated(handle, LIVE_HEARTBEAT_STATES, async (tx) => {
       await tx.query(
@@ -481,11 +487,14 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
   async persistPlannedFiles(handle: JobHandle, paths: string[]): Promise<boolean> {
     if (paths.length === 0) return true;
 
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
+    // `job_planned_files.file_path` is NOT in any B-tree index (PK is `(repo_id, job_id, seq)`):
+    // strip NUL bytes ONLY and never truncate path length so takeover healing (`localByPath.has(p)`)
+    // matches arbitrarily long paths byte-for-byte.
     const entries: PgPlannedFileEntry[] = paths.map((p, idx) => ({
       seq: idx,
-      filePath: clampIndexedString(p, 2000),
+      filePath: stripNullBytes(p),
     }));
     const byteBudget = resolvePgUnnestByteBudget();
     const chunks = chunkRowsByByteBudget(
@@ -505,7 +514,7 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
                FROM ${this.quotedSchema}.repos r
                JOIN ${this.quotedSchema}.index_jobs j ON j.repo_id = r.repo_id
                WHERE r.repo_id = $1 AND j.job_id = $2
-               FOR UPDATE OF r, j`,
+               FOR NO KEY UPDATE OF r, j`,
               [cleanRepoId, cleanJobId]
             );
             const row = checkRes.rows[0];
@@ -544,8 +553,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     handle: JobHandle,
     info: { stage: string; message: string; logUri?: string }
   ): Promise<boolean> {
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
     const cleanStage = stripNullBytes(info.stage);
     const cleanMessage = redactPostgresUrl(stripNullBytes(info.message)).slice(0, 16_384);
     const cleanLogUri = info.logUri ? redactPostgresUrl(stripNullBytes(info.logUri)) : null;
@@ -583,8 +592,8 @@ export class PostgresJobLedger implements PublicSurface<JobLedger> {
     handle: JobHandle,
     opts: { targetSha: string | null; artifactCarried: boolean }
   ): Promise<boolean> {
-    const cleanRepoId = clampIndexedString(handle.repoId, 400);
-    const cleanJobId = clampIndexedString(handle.jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(handle.repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(handle.jobId, 'job_id', 400);
     const cleanTargetSha = opts.targetSha ? stripNullBytes(opts.targetSha) : null;
 
     return this.predicated(handle, 'PUSH_REGISTRY', async (tx, row) => {

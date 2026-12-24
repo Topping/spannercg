@@ -363,12 +363,25 @@ function estimateFileWriteRowBytes(r: PgFileWriteRow): number {
 }
 
 /**
+ * Extract a PostgreSQL `SQLSTATE` or Node socket string code from either raw
+ * `pg` errors (`.code`) or wrapped `SpannerBackendError` instances (`.sqlState`,
+ * where `.code` holds the numeric gRPC status code).
+ */
+export function extractPgSqlState(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const sqlState = (err as { sqlState?: unknown }).sqlState;
+  if (typeof sqlState === 'string' && sqlState) return sqlState;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && code) return code;
+  return undefined;
+}
+
+/**
  * True when `err` is a transient PostgreSQL `40P01` (`deadlock_detected`) or
  * `40001` (`serialization_failure`) conflict eligible for transaction retry.
  */
 export function isTransientPgConflict(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
+  const code = extractPgSqlState(err);
   return code === '40P01' || code === '40001';
 }
 
@@ -378,8 +391,7 @@ export function isTransientPgConflict(err: unknown): boolean {
  * foreign-key errors on `file_contents`.
  */
 export function isPgUndefinedTableError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  return (err as { code?: unknown }).code === '42P01';
+  return extractPgSqlState(err) === '42P01';
 }
 
 /**
@@ -477,37 +489,61 @@ export function classifyPostgresGrpcCode(code: unknown): number | undefined {
 
 /**
  * Scrub any embedded PostgreSQL credentials and wrap failures in
- * {@link SpannerBackendError} with mapped `grpcCode` + preserved `code`.
+ * {@link SpannerBackendError} with numeric gRPC status on BOTH `grpcCode` and
+ * `code` (matching `@google-cloud/spanner` for upstream callers like
+ * `probeRegistry()`) plus the PostgreSQL `SQLSTATE` / socket code on `sqlState`.
  */
 export function asPostgresBackendError(err: unknown): SpannerBackendError {
   if (err instanceof SpannerBackendError) {
     const cleanMsg = redactPostgresUrl(err.message);
-    if (cleanMsg === err.message) {
+    const sqlState = extractPgSqlState(err);
+    const existingNumCode =
+      typeof (err as unknown as { code?: unknown }).code === 'number'
+        ? (err as unknown as { code: number }).code
+        : undefined;
+    const grpcCode = err.grpcCode ?? existingNumCode ?? classifyPostgresGrpcCode(sqlState);
+
+    if (
+      cleanMsg === err.message &&
+      err.grpcCode === grpcCode &&
+      (grpcCode === undefined || (err as { code?: unknown }).code === grpcCode) &&
+      (!sqlState || (err as { sqlState?: unknown }).sqlState === sqlState)
+    ) {
       if (typeof err.stack === 'string') {
         err.stack = redactPostgresUrl(err.stack);
       }
       return err;
     }
-    const recloned = new SpannerBackendError(cleanMsg, err.grpcCode);
+
+    const recloned = new SpannerBackendError(cleanMsg, grpcCode);
     if (typeof err.stack === 'string') {
       recloned.stack = redactPostgresUrl(err.stack);
     }
-    const existingCode = (err as { code?: unknown }).code;
-    if (typeof existingCode === 'string' && existingCode) {
-      Object.assign(recloned, { code: existingCode });
+    if (grpcCode !== undefined) {
+      Object.assign(recloned, { code: grpcCode });
+    }
+    if (sqlState) {
+      Object.assign(recloned, { sqlState });
     }
     return recloned;
   }
 
   const redacted = redactPostgresError(err);
-  const rawCode = (redacted as { code?: unknown }).code ?? (err as { code?: unknown })?.code;
-  const grpcCode = classifyPostgresGrpcCode(rawCode);
+  const sqlState = extractPgSqlState(redacted) ?? extractPgSqlState(err);
+  const rawNumCode =
+    err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'number'
+      ? (err as { code: number }).code
+      : undefined;
+  const grpcCode = rawNumCode ?? classifyPostgresGrpcCode(sqlState);
   const wrapped = new SpannerBackendError(redacted.message, grpcCode);
   if (typeof redacted.stack === 'string') {
     wrapped.stack = redacted.stack;
   }
-  if (typeof rawCode === 'string' && rawCode) {
-    Object.assign(wrapped, { code: rawCode });
+  if (grpcCode !== undefined) {
+    Object.assign(wrapped, { code: grpcCode });
+  }
+  if (sqlState) {
+    Object.assign(wrapped, { sqlState });
   }
   return wrapped;
 }

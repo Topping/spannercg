@@ -10,15 +10,16 @@ This repository is an **AI-built and AI-maintained private fork** of [`cloudspan
 
 1. **Private Fork — Never Rename the Package or Binary:**
    Keep `"name": "@google-cloud/spannercg"` in `package.json`, CLI binary `spannercg`, repo config `spannercg.json`, `~/.config/spannercg/config.json`, and all `plugin/*` manifests untouched. Renaming `"name"` breaks `__tests__/plugin-manifests.test.ts` and creates 13-file merge conflicts on every upstream version bump.
-2. **Strict Upstream Touchpoint Allowlist (`<= 8` files, `<= 120` net changed LOC):**
+2. **Strict Upstream Touchpoint Allowlist (`11` allowlisted files, `<= 120` added LOC):**
    Enforced mechanically by `node scripts/ci/check-upstream-diff.mjs`. Almost all fork code MUST live in new, fork-owned paths (`src/backends/postgres/`, `src/setup/postgres.ts`, `deploy/`, `docs/postgres/`, `scripts/ci/`, `scripts/dev/`, `__tests__/*-pg.test.ts`).
    The **only** upstream-tracked files you may ever edit are:
+   - `.gitignore` (transient Postgres test reports & local DB2 data dirs)
    - `package.json` & `package-lock.json` (`pg`, `@types/pg`, `copy-assets`, `test:pg*` / `verify:fork` scripts)
    - `vitest.config.ts` (adding Postgres files to `coverage.include`)
    - `src/db/connection-profile.ts` (`SpannerBackendKind` union + `postgres` profile using `postgresUrl`, NEVER `.endpoint`)
    - `src/setup/global-config.ts` (switch-safe non-secret `postgres` profile persistence)
    - `src/db/spanner-store.ts` (factory dispatch in `SpannerStore.open` / `SpannerStore.create`)
-   - `src/registry/registry-store.ts` (factory dispatch in `RegistryStore.open` / `RegistryStore.create`)
+   - `src/registry/registry-store.ts` (factory dispatch in `RegistryStore.open` / `RegistryStore.create` / `RegistryStore.openOrCreate`)
    - `src/registry/job-ledger.ts` (thin delegation seam to `PostgresJobLedger` — **never** regex-transpile GoogleSQL at runtime)
    - `src/db/spanner-preflight.ts` & `src/bin/codegraph.ts` (`setup`/`connect --backend postgres` & error hints)
 3. **Never Edit Upstream Guards, Omni Suites, or Upstream Workflows:**

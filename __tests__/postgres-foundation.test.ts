@@ -79,6 +79,7 @@ import {
   comparePgCCollation,
   escapePgLike,
   extractPgReferenceNameTail,
+  extractPgSqlState,
   isPgUndefinedTableError,
   isTransientPgConflict,
   openPostgresGraphStore,
@@ -90,6 +91,7 @@ import {
   DEFAULT_PG_JOB_RETENTION_MS,
   PostgresJobLedger,
   resolvePgJobRetentionMs,
+  validatePgRegistryKey,
 } from '../src/backends/postgres/postgres-job-ledger';
 import {
   MIN_PG_SERVER_VERSION_NUM,
@@ -970,6 +972,16 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(badUrl.error).toMatch(/PostgreSQL configuration error/);
     expect(badUrl.error).not.toContain('leak_me');
 
+    // 3b. Invalid database schema identifier rejected via quotePgSchema validation (ok=false)
+    for (const invalidDb of ['public', 'bad_schema', 'cg-', 'cg-DROP;TABLE']) {
+      const badSchema = await preflightPostgres({
+        ...pgCoords,
+        database: invalidDb,
+      });
+      expect(badSchema.ok).toBe(false);
+      expect(badSchema.error).toMatch(/PostgreSQL configuration error.*Invalid PostgreSQL schema identifier/);
+    }
+
     // 4. Server version < 180000 rejected cleanly
     expect(MIN_PG_SERVER_VERSION_NUM).toBe(180_000);
     const oldPg = await preflightPostgres(pgCoords, {
@@ -982,7 +994,8 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(oldPg.instanceExists).toBe(true);
     expect(oldPg.error).toMatch(/PostgreSQL 18 or newer is required.*17\.4/);
 
-    // 5. Server version >= 180000 with existing schema + undefined project_metadata table -> hasGraph=false, ok=true
+    // 5. Server version >= 180000 with existing schema (`to_regnamespace` + `has_schema_privilege`)
+    //    + undefined project_metadata table -> hasGraph=false, ok=true
     let callIdx = 0;
     const emptySchemaRes = await preflightPostgres(pgCoords, {
       env: {},
@@ -990,7 +1003,9 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
         query: async () => {
           callIdx++;
           if (callIdx === 1) return { rows: [{ ver_num: 180007, ver_str: '18.7' }] as never };
-          if (callIdx === 2) return { rows: [{ one: 1 }] as never };
+          if (callIdx === 2) {
+            return { rows: [{ ns: '"cg-acme-repo"', has_usage: true }] as never };
+          }
           throw Object.assign(new Error('relation project_metadata does not exist'), {
             code: '42P01',
           });
@@ -998,6 +1013,45 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
       },
     });
     expect(emptySchemaRes).toEqual({
+      checked: true,
+      ok: true,
+      instanceExists: true,
+      databaseExists: true,
+      hasGraph: false,
+    });
+
+    // 5b. Physical schema exists (`to_regnamespace` non-null) but role lacks USAGE privilege -> ok=false, databaseExists=true
+    let noUsageIdx = 0;
+    const noUsageRes = await preflightPostgres(pgCoords, {
+      env: {},
+      pool: {
+        query: async () => {
+          noUsageIdx++;
+          if (noUsageIdx === 1) return { rows: [{ ver_num: 180007, ver_str: '18.7' }] as never };
+          return { rows: [{ ns: '"cg-acme-repo"', has_usage: false }] as never };
+        },
+      },
+    });
+    expect(noUsageRes.ok).toBe(false);
+    expect(noUsageRes.databaseExists).toBe(true);
+    expect(noUsageRes.error).toMatch(/Insufficient PostgreSQL privileges/);
+
+    // 5c. Valid registry schema identifier (`codegraph-registry`) probes registry namespace cleanly
+    let regCheckIdx = 0;
+    const regSchemaRes = await preflightPostgres(
+      { ...pgCoords, database: 'codegraph-registry' },
+      {
+        env: {},
+        pool: {
+          query: async () => {
+            regCheckIdx++;
+            if (regCheckIdx === 1) return { rows: [{ ver_num: 180007, ver_str: '18.7' }] as never };
+            return { rows: [{ ns: 'codegraph_registry', has_usage: true }] as never };
+          },
+        },
+      }
+    );
+    expect(regSchemaRes).toEqual({
       checked: true,
       ok: true,
       instanceExists: true,
@@ -1013,9 +1067,11 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
         query: async () => {
           permIdx++;
           if (permIdx === 1) return { rows: [{ ver_num: 190000, ver_str: '19.0' }] as never };
-          if (permIdx === 2) return { rows: [{ one: 1 }] as never };
+          if (permIdx === 2) {
+            return { rows: [{ ns: '"cg-acme-repo"', has_usage: true }] as never };
+          }
           throw Object.assign(
-            new Error('permission denied for schema at postgresql://u:pw_leak@127.0.0.1:5432/db'),
+            new Error('permission denied for table project_metadata at postgresql://u:pw_leak@127.0.0.1:5432/db'),
             { code: '42501' }
           );
         },
@@ -1025,15 +1081,30 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(permDeniedRes.error).toMatch(/Insufficient PostgreSQL privileges/);
     expect(permDeniedRes.error).not.toContain('pw_leak');
 
-    // 7. Auth & error classification helpers + integration into authErrorHint / classifySpannerError
+    // 7. Auth & error classification helpers (incl. 28000 `no encryption` TLS hint + server message retention)
     expect(postgresAuthErrorHint(null)).toBeNull();
-    const pwErr = Object.assign(
-      new Error('password authentication failed for user "cg" at postgres://cg:s3cr3t@host:5432/db'),
-      { code: '28P01', grpcCode: 16 }
+    const pwErr = asPostgresBackendError(
+      Object.assign(
+        new Error('password authentication failed for user "cg" at postgres://cg:s3cr3t@host:5432/db'),
+        { code: '28P01' }
+      )
     );
-    expect(authErrorHint(pwErr)).toMatch(/PostgreSQL authentication failed/);
+    expect((pwErr as unknown as { code?: number; sqlState?: string }).code).toBe(16);
+    expect((pwErr as unknown as { sqlState?: string }).sqlState).toBe('28P01');
+    expect(authErrorHint(pwErr)).toMatch(/PostgreSQL authentication failed.*password authentication failed for user "cg"/);
     expect(authErrorHint(pwErr)).not.toMatch(/gcloud auth/);
     expect(authErrorHint(pwErr)).not.toContain('s3cr3t');
+
+    const tlsRequiredErr = asPostgresBackendError(
+      Object.assign(
+        new Error('no pg_hba.conf entry for host "10.0.1.5", user "cg_iam", database "spannercg", no encryption (postgres://cg_iam:tok_secret@rds:5432/spannercg)'),
+        { code: '28000' }
+      )
+    );
+    const tlsHint = authErrorHint(tlsRequiredErr);
+    expect(tlsHint).toMatch(/rejected unencrypted connection.*no pg_hba\.conf entry/);
+    expect(tlsHint).toMatch(/sslmode=require.*sslmode=verify-full.*PGSSLROOTCERT/);
+    expect(tlsHint).not.toContain('tok_secret');
 
     const cmdErr = new Error('SPANNERCG_POSTGRES_PASSWORD_CMD failed with exit code 1.');
     expect(postgresAuthErrorHint(cmdErr)).toMatch(/dynamic password command failed/);
@@ -1057,11 +1128,15 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
       )
     ).toSatisfy((msg: string) => msg.includes('PostgreSQL preflight failed') && !msg.includes('sec'));
 
-    // 8. resolvePgJobRetentionMs defaults to 90 days and honors positive numeric override
+    // 8. resolvePgJobRetentionMs & validatePgRegistryKey strict non-truncating key guard
     expect(resolvePgJobRetentionMs({})).toBe(DEFAULT_PG_JOB_RETENTION_MS);
     expect(resolvePgJobRetentionMs({ SPANNERCG_PG_JOB_RETENTION_MS: '60000' })).toBe(60_000);
     expect(resolvePgJobRetentionMs({ SPANNERCG_PG_JOB_RETENTION_MS: 'bad' })).toBe(
       DEFAULT_PG_JOB_RETENTION_MS
+    );
+    expect(validatePgRegistryKey('src/\0clean.ts', 'file_path', 2000)).toBe('src/clean.ts');
+    expect(() => validatePgRegistryKey('x'.repeat(2001), 'file_path', 2000)).toThrow(
+      /exceeds 2000-byte B-tree key limit/
     );
   });
 });
@@ -1697,20 +1772,40 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     expect(classifyPostgresGrpcCode('ECONNREFUSED')).toBe(14);
     expect(classifyPostgresGrpcCode('XX000')).toBeUndefined();
 
-    // asPostgresBackendError redacts credentials and preserves SpannerBackendError + grpcCode
-    const rawPgErr = Object.assign(
-      new Error('connect failed for postgresql://cg_user:top_secret_pw@db.example.com:5432/cg'),
-      { code: '42P01' }
-    );
-    const wrapped = asPostgresBackendError(rawPgErr);
-    expect(wrapped).toBeInstanceOf(SpannerBackendError);
-    expect(wrapped.grpcCode).toBe(5);
-    expect((wrapped as unknown as { code?: string }).code).toBe('42P01');
-    expect(wrapped.message).not.toContain('top_secret_pw');
-    expect(wrapped.message).toContain('postgresql://cg_user:***@db.example.com:5432/cg');
+    // asPostgresBackendError redacts credentials, puts numeric gRPC status on BOTH `.grpcCode`
+    // and `.code` (for upstream callers like `probeRegistry()`), and preserves SQLSTATE on `.sqlState`!
+    const expectedGrpcMap: Array<[string, number]> = [
+      ['42P01', 5],
+      ['23505', 6],
+      ['42501', 7],
+      ['28P01', 16],
+      ['28000', 16],
+      ['57014', 4],
+      ['40001', 10],
+      ['ECONNREFUSED', 14],
+    ];
+    for (const [sqlState, expectedGrpc] of expectedGrpcMap) {
+      const mapped = asPostgresBackendError(
+        Object.assign(
+          new Error('connect failed for postgresql://cg_user:top_secret_pw@db.example.com:5432/cg'),
+          { code: sqlState }
+        )
+      );
+      expect(mapped).toBeInstanceOf(SpannerBackendError);
+      expect(mapped.grpcCode).toBe(expectedGrpc);
+      expect((mapped as unknown as { code?: number }).code).toBe(expectedGrpc);
+      expect((mapped as unknown as { sqlState?: string }).sqlState).toBe(sqlState);
+      expect(extractPgSqlState(mapped)).toBe(sqlState);
+      expect(mapped.message).not.toContain('top_secret_pw');
+      expect(mapped.message).toContain('postgresql://cg_user:***@db.example.com:5432/cg');
+    }
 
-    // Already-wrapped SpannerBackendError passes through (or re-redacts if secret present)
-    const cleanBackendErr = new SpannerBackendError('already clean', 14);
+    expect(isTransientPgConflict(asPostgresBackendError(Object.assign(new Error('dl'), { code: '40P01' })))).toBe(true);
+    expect(isPgUndefinedTableError(asPostgresBackendError(Object.assign(new Error('missing'), { code: '42P01' })))).toBe(true);
+
+    // Already-wrapped SpannerBackendError passes through (or backfills numeric `.code` / scrubs secret)
+    const cleanBackendErr = asPostgresBackendError(new SpannerBackendError('already clean', 14));
+    expect((cleanBackendErr as unknown as { code?: number }).code).toBe(14);
     expect(asPostgresBackendError(cleanBackendErr)).toBe(cleanBackendErr);
 
     const dirtyBackendErr = new SpannerBackendError(
@@ -1719,6 +1814,7 @@ describe('pg-pool: unit config decomposition, SSL modes, dynamic token cache & t
     );
     const scrubbedBackendErr = asPostgresBackendError(dirtyBackendErr);
     expect(scrubbedBackendErr.grpcCode).toBe(14);
+    expect((scrubbedBackendErr as unknown as { code?: number }).code).toBe(14);
     expect(scrubbedBackendErr.message).not.toContain('leak_me');
 
     // Deterministic UUIDv8 ref IDs and vocab rows

@@ -13,11 +13,13 @@
  *     bootstraps on first run.
  *   - Receipt-last `pushFileBundles` with `PENDING_RECEIPT_FINGERPRINT` two-phase
  *     sentinel safety on oversized files, deterministic `COLLATE "C"` primary-key
- *     sorting, intra-batch PK deduplication, dual row + UTF-8 byte-budget
- *     `UNNEST` chunking (`<= 32 MiB`), `ON CONFLICT DO UPDATE` idempotency, and
- *     bounded jittered retry on `40P01`/`40001` (`REQ-PAR-05`, `REQ-PAR-06`).
+ *     sorting, intra-batch PK deduplication, strict non-truncating PK validation,
+ *     dual row + UTF-8 byte-budget `UNNEST` chunking (`<= 32 MiB`),
+ *     `ON CONFLICT DO UPDATE` idempotency, exact `beforeRequest` error-identity
+ *     propagation, and bounded jittered retry on `40P01`/`40001`
+ *     (`REQ-PAR-05`, `REQ-PAR-06`).
  *   - Exposes `readonly postgresJobLedger: PostgresJobLedger` for native
- *     `SELECT ... FOR UPDATE` single-writer fencing (`ARCHITECTURE.md` §1.4).
+ *     `SELECT ... FOR NO KEY UPDATE` single-writer fencing (`ARCHITECTURE.md` §1.4).
  */
 
 import { SpannerConfigError, toConnectionProfile } from '../../db/connection-profile';
@@ -58,7 +60,7 @@ import {
   resolvePgUnnestByteBudget,
   withPgTransientRetry,
 } from './postgres-graph-store';
-import { PostgresJobLedger } from './postgres-job-ledger';
+import { PostgresJobLedger, validatePgRegistryKey } from './postgres-job-ledger';
 import type { PublicSurface } from './type-conformance';
 
 /** Advisory xact lock namespace ID for registry DDL bootstrap (`0x73706372` = "spcr"). */
@@ -74,6 +76,15 @@ const MODS_PER_REF_UPSERT = 14;
 const MODS_PER_DEF_DELETE = 2;
 const MODS_PER_REF_DELETE = 2;
 const MODS_PER_RECEIPT = 3;
+
+/**
+ * Private envelope preserving exact reference identity & class of any error
+ * thrown by caller-supplied `beforeRequest` fence/heartbeat hooks across
+ * `commitGroupChunk` -> `executeMutationWave`.
+ */
+class BeforeRequestAbort {
+  constructor(readonly rawError: unknown) {}
+}
 
 interface PgDefKeyEntry {
   filePath: string;
@@ -297,13 +308,16 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     info: { graphDatabase: string; gitRemote?: string; defaultBranch?: string }
   ): Promise<void> {
     this.assertOpen();
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const cleanGraphDb = stripNullBytes(info.graphDatabase);
     const cleanRemote = stripNullBytesNullable(info.gitRemote);
     const cleanBranch = stripNullBytesNullable(info.defaultBranch);
 
     try {
       await withPgTransientRetry(async () => {
+        // Exact upstream parity (`src/registry/registry-store.ts:311-315`):
+        // on ALREADY_EXISTS update ONLY `graph_database` and `updated_at`,
+        // never mutating `git_remote`, `default_branch`, or coordination fields.
         await this.pool.query(
           `INSERT INTO ${this.quotedSchema}.repos (
              repo_id, graph_database, git_remote, default_branch, writer_epoch, updated_at
@@ -311,8 +325,6 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
            VALUES ($1, $2, $3, $4, 0, clock_timestamp())
            ON CONFLICT (repo_id) DO UPDATE SET
              graph_database = EXCLUDED.graph_database,
-             git_remote = COALESCE(EXCLUDED.git_remote, ${this.quotedSchema}.repos.git_remote),
-             default_branch = COALESCE(EXCLUDED.default_branch, ${this.quotedSchema}.repos.default_branch),
              updated_at = clock_timestamp()`,
           [cleanRepoId, cleanGraphDb, cleanRemote, cleanBranch]
         );
@@ -323,7 +335,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async getRepoHeadSha(repoId: string): Promise<string | null> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const rows = await this.q<{ head_sha: string | null }>(
       `SELECT head_sha FROM ${this.quotedSchema}.repos WHERE repo_id = $1`,
       [cleanRepoId]
@@ -332,20 +344,23 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async listRepos(): Promise<RegistryRepoRow[]> {
+    // Table-qualify `ORDER BY r.updated_at DESC` so PostgreSQL resolves the
+    // indexed `TIMESTAMPTZ` table column (`idx_repos_updated_at`) rather than
+    // the `to_char(...) AS updated_at` output alias.
     const rows = await this.q<RegistryRepoRow & QueryResultRow>(
-      `SELECT repo_id,
-              git_remote,
-              default_branch,
-              graph_database,
-              languages,
-              head_sha,
-              extractor_version,
-              artifact_policy,
-              writer_epoch,
-              active_job_id,
-              to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
-       FROM ${this.quotedSchema}.repos
-       ORDER BY updated_at DESC, repo_id ASC`
+      `SELECT r.repo_id,
+              r.git_remote,
+              r.default_branch,
+              r.graph_database,
+              r.languages,
+              r.head_sha,
+              r.extractor_version,
+              r.artifact_policy,
+              r.writer_epoch,
+              r.active_job_id,
+              to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+       FROM ${this.quotedSchema}.repos r
+       ORDER BY r.updated_at DESC, r.repo_id ASC`
     );
     return rows.map((r) => ({
       repo_id: r.repo_id,
@@ -363,32 +378,35 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async listRecentJobs(repoId: string, limit = 20): Promise<RegistryJobRow[]> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const safeLimit = Math.max(0, Math.trunc(limit));
+    // Table-qualify `ORDER BY j.created_at DESC` so PostgreSQL uses
+    // `idx_index_jobs_repo_created (repo_id, created_at DESC)` rather than
+    // sorting on the `to_char(...) AS created_at` text alias.
     const rows = await this.q<RegistryJobRow & QueryResultRow>(
-      `SELECT job_id,
-              epoch,
-              kind,
-              target_sha,
-              corpus_hash,
-              state,
-              stage_detail,
-              artifact_uri,
-              error_stage,
-              error_message,
-              worker,
+      `SELECT j.job_id,
+              j.epoch,
+              j.kind,
+              j.target_sha,
+              j.corpus_hash,
+              j.state,
+              j.stage_detail,
+              j.artifact_uri,
+              j.error_stage,
+              j.error_message,
+              j.worker,
               CASE
-                WHEN heartbeat_at IS NULL THEN NULL
-                ELSE to_char(heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                WHEN j.heartbeat_at IS NULL THEN NULL
+                ELSE to_char(j.heartbeat_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
               END AS heartbeat_at,
-              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+              to_char(j.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
               CASE
-                WHEN finished_at IS NULL THEN NULL
-                ELSE to_char(finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                WHEN j.finished_at IS NULL THEN NULL
+                ELSE to_char(j.finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
               END AS finished_at
-       FROM ${this.quotedSchema}.index_jobs
-       WHERE repo_id = $1
-       ORDER BY created_at DESC, epoch DESC, job_id ASC
+       FROM ${this.quotedSchema}.index_jobs j
+       WHERE j.repo_id = $1
+       ORDER BY j.created_at DESC, j.epoch DESC, j.job_id ASC
        LIMIT $2::int`,
       [cleanRepoId, safeLimit]
     );
@@ -411,8 +429,8 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async getJobEvents(repoId: string, jobId: string): Promise<RegistryJobEventRow[]> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
-    const cleanJobId = clampIndexedString(jobId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
+    const cleanJobId = validatePgRegistryKey(jobId, 'job_id', 400);
     const rows = await this.q<RegistryJobEventRow & QueryResultRow>(
       `SELECT seq,
               to_char(at_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at_time,
@@ -434,11 +452,12 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async getRegistryFiles(repoId: string): Promise<Map<string, string>> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const rows = await this.q<{ file_path: string; fingerprint: string }>(
       `SELECT file_path, fingerprint
        FROM ${this.quotedSchema}.registry_files
-       WHERE repo_id = $1`,
+       WHERE repo_id = $1
+       ORDER BY file_path ASC`,
       [cleanRepoId]
     );
     return new Map(rows.map((r) => [r.file_path, r.fingerprint]));
@@ -456,8 +475,10 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     const refKeys = new Map<string, Array<{ hash: Buffer; edgeKind: string }>>();
     if (paths.length === 0) return { defKeys, refKeys };
 
-    const cleanRepoId = clampIndexedString(repoId, 400);
-    const cleanPaths = [...new Set(paths.map((p) => clampIndexedString(p, 2000)))];
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
+    const cleanPaths = [
+      ...new Set(paths.map((p) => validatePgRegistryKey(p, 'file_path', 2000))),
+    ];
 
     for (let i = 0; i < cleanPaths.length; i += KEY_READ_PATH_CHUNK) {
       const batch = cleanPaths.slice(i, i + KEY_READ_PATH_CHUNK);
@@ -512,7 +533,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     this.assertOpen();
     if (bundles.length === 0 && removed.length === 0) return;
 
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const maxGroupMods = resolveRegistryMaxGroupMods();
     const maxDefDeletes = Math.max(1, Math.floor(maxGroupMods / MODS_PER_DEF_DELETE));
     const maxRefDeletes = Math.max(1, Math.floor(maxGroupMods / MODS_PER_REF_DELETE));
@@ -536,7 +557,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     };
 
     for (const b of bundles) {
-      const cleanPath = clampIndexedString(b.path, 2000);
+      const cleanPath = validatePgRegistryKey(b.path, 'file_path', 2000);
       const cleanFp = stripNullBytes(b.fingerprint);
 
       const defRows: PgDefWriteRow[] = b.defs.map((d) => ({
@@ -551,7 +572,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       const refRows: PgRefWriteRow[] = b.refs.map((r) => ({
         filePath: cleanPath,
         symbolHash: toBufferBytea(r.symbolHash),
-        edgeKind: clampIndexedString(r.edgeKind, 128),
+        edgeKind: validatePgRegistryKey(r.edgeKind, 'edge_kind', 128),
         symbolNorm: clampIndexedString(r.symbolNorm, 2000),
         versionRef: null,
         nodeId: clampIndexedString(r.nodeId, 200),
@@ -575,13 +596,13 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
         .filter(
           (r) =>
             !newRefKeys.has(
-              `${r.hash.toString('hex')}|${clampIndexedString(r.edgeKind, 128)}`
+              `${r.hash.toString('hex')}|${validatePgRegistryKey(r.edgeKind, 'edge_kind', 128)}`
             )
         )
         .map((r) => ({
           filePath: cleanPath,
           symbolHash: toBufferBytea(r.hash),
-          edgeKind: clampIndexedString(r.edgeKind, 128),
+          edgeKind: validatePgRegistryKey(r.edgeKind, 'edge_kind', 128),
         }));
 
       const estMods =
@@ -643,7 +664,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     }
 
     for (const rawPath of removed) {
-      const cleanPath = clampIndexedString(rawPath, 2000);
+      const cleanPath = validatePgRegistryKey(rawPath, 'file_path', 2000);
       const oldDefs = (
         existing.defKeys.get(rawPath) ?? existing.defKeys.get(cleanPath) ?? []
       ).map((h) => ({ filePath: cleanPath, symbolHash: toBufferBytea(h) }));
@@ -652,7 +673,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       ).map((r) => ({
         filePath: cleanPath,
         symbolHash: toBufferBytea(r.hash),
-        edgeKind: clampIndexedString(r.edgeKind, 128),
+        edgeKind: validatePgRegistryKey(r.edgeKind, 'edge_kind', 128),
       }));
 
       const estMods =
@@ -748,6 +769,9 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
         Array.from({ length: Math.min(concurrency, chunks.length) }, () => worker())
       );
     } catch (err) {
+      if (err instanceof BeforeRequestAbort) {
+        throw err.rawError;
+      }
       if (
         err instanceof Error &&
         err.message.startsWith('SPANNERCG_TEST_REGISTRY_FAIL_AFTER tripped')
@@ -806,18 +830,13 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
       comparePgCCollation(a.filePath, b.filePath)
     );
 
-    let guardErr: unknown;
-    let guardFailed = false;
-
     try {
       await withPgTransientRetry(async () => {
         if (beforeRequest) {
           try {
             await beforeRequest();
           } catch (cbErr) {
-            guardFailed = true;
-            guardErr = cbErr;
-            throw cbErr;
+            throw new BeforeRequestAbort(cbErr);
           }
         }
 
@@ -836,7 +855,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
         });
       });
     } catch (err) {
-      if (guardFailed) throw guardErr;
+      if (err instanceof BeforeRequestAbort) throw err;
       throw asPostgresBackendError(err);
     }
   }
@@ -1021,7 +1040,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
     onProgress?: (table: string, deleted: number) => void
   ): Promise<{ refs: number; defs: number; files: number; jobs: number }> {
     this.assertOpen();
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
 
     const drainChunked = async (
       table: string,
@@ -1122,21 +1141,21 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   }
 
   async getRepo(repoId: string): Promise<RegistryRepoRow | null> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const rows = await this.q<RegistryRepoRow & QueryResultRow>(
-      `SELECT repo_id,
-              git_remote,
-              default_branch,
-              graph_database,
-              languages,
-              head_sha,
-              extractor_version,
-              artifact_policy,
-              writer_epoch,
-              active_job_id,
-              to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
-       FROM ${this.quotedSchema}.repos
-       WHERE repo_id = $1`,
+      `SELECT r.repo_id,
+              r.git_remote,
+              r.default_branch,
+              r.graph_database,
+              r.languages,
+              r.head_sha,
+              r.extractor_version,
+              r.artifact_policy,
+              r.writer_epoch,
+              r.active_job_id,
+              to_char(r.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
+       FROM ${this.quotedSchema}.repos r
+       WHERE r.repo_id = $1`,
       [cleanRepoId]
     );
     const r = rows[0];
@@ -1159,7 +1178,7 @@ export class PostgresRegistryStore implements PublicSurface<RegistryStore> {
   async countRepoData(
     repoId: string
   ): Promise<{ files: number; defs: number; refs: number; jobs: number }> {
-    const cleanRepoId = clampIndexedString(repoId, 400);
+    const cleanRepoId = validatePgRegistryKey(repoId, 'repo_id', 400);
     const [row] = await this.q<{
       files: number;
       defs: number;

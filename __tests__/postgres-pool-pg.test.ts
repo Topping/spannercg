@@ -40,6 +40,7 @@ import {
 } from '../src/backends/postgres/pg-ident';
 import {
   closeAllPostgresPools,
+  closePostgresPool,
   createPostgresPool,
   getActivePostgresPoolCount,
   getSharedPostgresPool,
@@ -48,6 +49,7 @@ import {
 import { preflightSpanner } from '../src/db/spanner-preflight';
 import { SpannerStore } from '../src/db/spanner-store';
 import { RegistryStore } from '../src/registry/registry-store';
+import { probeRegistry } from '../src/setup/engineer';
 
 // Enforce zero non-loopback TCP & zero *.googleapis.com DNS in-process:
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -475,6 +477,20 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
           databaseExists: true,
           hasGraph: true,
         });
+
+        // Unprivileged `readerUrl` role (without GRANT USAGE on `seamSchema`):
+        // `to_regnamespace` + `has_schema_privilege` MUST detect physical existence AND surface `ok: false` privilege error!
+        if (pgEnv.canManageRoles) {
+          const pfReaderDenied = await preflightSpanner({
+            ...stubCfg,
+            postgresUrl: pgEnv.readerUrl,
+          });
+          expect(pfReaderDenied.ok).toBe(false);
+          expect(pfReaderDenied.databaseExists).toBe(true);
+          expect(pfReaderDenied.error).toMatch(/Insufficient PostgreSQL privileges/);
+          await closePostgresPool(pgEnv.readerUrl);
+        }
+
         const reopened = SpannerStore.open(stubCfg);
         expect(await reopened.getNodeAndEdgeCount()).toEqual({ nodes: 0, edges: 0 });
         await reopened.close();
@@ -489,8 +505,31 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
         database: `reg-p1c-${process.pid % 10000}`,
         postgresUrl: pgEnv.appUrl,
       };
+      // Unmodified upstream `probeRegistry()` (`src/setup/engineer.ts`) relies on numeric gRPC `.code` (5 / 7 / 16)!
+      const missingProbe = await probeRegistry(regStubCfg);
+      expect(missingProbe).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
       const pgReg = await RegistryStore.openOrCreate(regStubCfg);
       try {
+        expect(await probeRegistry(regStubCfg)).toEqual({ ok: true, repoCount: 0 });
+        if (pgEnv.canManageRoles) {
+          const deniedProbe = await probeRegistry({
+            ...regStubCfg,
+            postgresUrl: pgEnv.readerUrl,
+          });
+          expect(deniedProbe).toMatchObject({ ok: false, code: 'PERMISSION_DENIED' });
+          await closePostgresPool(pgEnv.readerUrl);
+
+          const badPwUrl = new URL(pgEnv.appUrl);
+          badPwUrl.password = 'definitely_wrong_pw_probe';
+          const unauthProbe = await probeRegistry({
+            ...regStubCfg,
+            postgresUrl: badPwUrl.toString(),
+          });
+          expect(unauthProbe).toMatchObject({ ok: false, code: 'UNAUTHENTICATED' });
+          expect(unauthProbe.message).not.toContain('definitely_wrong_pw_probe');
+          await closePostgresPool(badPwUrl.toString());
+        }
         expect(await pgReg.listRepos()).toEqual([]);
         await pgReg.dropDatabase();
       } finally {
