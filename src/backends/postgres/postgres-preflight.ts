@@ -58,13 +58,44 @@ export interface PostgresPreflightOptions {
 const PG_TLS_REQUIRED_MSG_RE =
   /no encryption|SSL off|SSL.*required|must use SSL|pg_hba\.conf.*SSL|encryption is required/i;
 
+const PG_EVIDENCE_MSG_RE =
+  /\bpg_hba\.conf\b|\bpostgres(?:ql)?:\/|\bSPANNERCG_POSTGRES|\bPGPASSWORD\b|\bPGSSL/i;
+
+const PG_SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+
+function hasExplicitPostgresEvidence(
+  err: unknown,
+  sqlState: string | undefined,
+  cleanMsg: string,
+  knownPostgresContext = false
+): boolean {
+  if (knownPostgresContext) return true;
+  if (typeof sqlState === 'string' && PG_SQLSTATE_RE.test(sqlState)) return true;
+  if (PG_EVIDENCE_MSG_RE.test(cleanMsg)) return true;
+  if (err && typeof err === 'object') {
+    const rec = err as { severity?: unknown; routine?: unknown };
+    if (typeof rec.severity === 'string' && typeof rec.routine === 'string') {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Return an actionable, credential-redacted remediation hint when `err` is a
  * PostgreSQL authentication, TLS-required (`28000` `no encryption`), or
  * `SPANNERCG_POSTGRES_PASSWORD_CMD` token failure, or `null` when `err` is not
  * a PostgreSQL auth/handshake failure.
+ *
+ * Strictly gated on explicit PostgreSQL evidence (`sqlState`, `pg_hba.conf`,
+ * `postgres://`, `SPANNERCG_POSTGRES*`, `pg` `DatabaseError` fields, or an
+ * explicit `backend === 'postgres'` caller context) so config-free
+ * `authErrorHint(err)` NEVER misclassifies Cloud Spanner gRPC OpenSSL errors.
  */
-export function postgresAuthErrorHint(err: unknown): string | null {
+export function postgresAuthErrorHint(
+  err: unknown,
+  opts?: { knownPostgresContext?: boolean }
+): string | null {
   if (!err || (typeof err !== 'object' && typeof err !== 'string')) return null;
   const sqlState = typeof err === 'object' ? extractPgSqlState(err) : undefined;
   const rawMsg =
@@ -80,6 +111,10 @@ export function postgresAuthErrorHint(err: unknown): string | null {
       `PostgreSQL dynamic password command failed (${cleanMsg}). ` +
       'Verify SPANNERCG_POSTGRES_PASSWORD_CMD (for example `aws rds generate-db-auth-token ...`) outputs a valid token to stdout.'
     );
+  }
+
+  if (!hasExplicitPostgresEvidence(err, sqlState, cleanMsg, opts?.knownPostgresContext)) {
+    return null;
   }
 
   if (PG_TLS_REQUIRED_MSG_RE.test(cleanMsg)) {
@@ -112,7 +147,9 @@ export function classifyPostgresPreflightError(
   err: unknown,
   cfg?: SpannerCoordsLike & { database?: string }
 ): string {
-  const authHint = postgresAuthErrorHint(err);
+  const authHint = postgresAuthErrorHint(err, {
+    knownPostgresContext: cfg?.backend === 'postgres' || Boolean(cfg?.postgresUrl),
+  });
   if (authHint) return authHint;
 
   const redacted = redactPostgresError(err);

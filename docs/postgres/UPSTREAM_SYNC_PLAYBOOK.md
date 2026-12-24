@@ -41,7 +41,7 @@ If `npm run verify:fork` exits `0`, check whether upstream added any new `__test
 ---
 
 ### Case B: Merge Conflict Occurred
-Because `REQ-ISO-01` limits upstream edits to `<= 8` files, conflicts can **only** occur in those allowlisted choke points. Resolve them deterministically:
+Because `REQ-ISO-01` limits upstream edits to `11` allowlisted files (`<= 120` added LOC), conflicts can **only** occur in those allowlisted choke points. Resolve them deterministically:
 
 1. **`package.json` / `package-lock.json`:**
    - Accept upstream's `version`, `dependencies`, `devDependencies`, and `scripts` changes completely.

@@ -1106,6 +1106,29 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(tlsHint).toMatch(/sslmode=require.*sslmode=verify-full.*PGSSLROOTCERT/);
     expect(tlsHint).not.toContain('tok_secret');
 
+    // Cloud Spanner gRPC OpenSSL errors (`SSL ... certificate required`) have zero PostgreSQL
+    // evidence and MUST NOT be hijacked by `postgresAuthErrorHint`!
+    const grpcSslUnavailable = Object.assign(
+      new Error('14 UNAVAILABLE: SSL routines:ssl3_read_bytes:tlsv13 alert certificate required'),
+      { code: 14 }
+    );
+    expect(postgresAuthErrorHint(grpcSslUnavailable)).toBeNull();
+    expect(authErrorHint(grpcSslUnavailable)).toBeNull();
+
+    const grpcSslUnauth = Object.assign(
+      new Error('16 UNAUTHENTICATED: SSL routines:ssl3_read_bytes:tlsv13 alert certificate required'),
+      { code: 16 }
+    );
+    expect(postgresAuthErrorHint(grpcSslUnauth)).toBeNull();
+    expect(authErrorHint(grpcSslUnauth)).toMatch(/gcloud auth application-default login/);
+
+    // Genuine PG DatabaseError fields (`severity` + `routine`) without sqlState still qualify as PG evidence
+    const pgDriverAuthErr = Object.assign(
+      new Error('PAM authentication failed for user "cg_iam"'),
+      { severity: 'FATAL', routine: 'auth_failed' }
+    );
+    expect(authErrorHint(pgDriverAuthErr)).toMatch(/PostgreSQL authentication failed/);
+
     const cmdErr = new Error('SPANNERCG_POSTGRES_PASSWORD_CMD failed with exit code 1.');
     expect(postgresAuthErrorHint(cmdErr)).toMatch(/dynamic password command failed/);
 
