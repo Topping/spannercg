@@ -25,8 +25,8 @@ This repository is an **AI-built and AI-maintained private fork** of [`cloudspan
    `__tests__/architecture-guards.test.ts` asserts exact literals inside `README.md`, `.github/workflows/ci.yml`, `.github/workflows/nightly-omni.yml`, and `scripts/ci/omni-*`. Leave all of those untouched; put fork CI in `.github/workflows/postgres-ci.yml` and `.github/workflows/upstream-sync.yml`, and fork guards in `__tests__/postgres-architecture-guards.test.ts`.
 4. **Never Declare Done Without `npm run verify:fork` Passing:**
    Every change must pass `npm run verify:fork` (`build` -> `check-upstream-diff` -> `vitest --coverage` -> real-PostgreSQL `*-pg.test.ts` suites -> `pg-gate.cjs` zero-skip check).
-5. **Zero Test Cheating:**
-   Never add `if (!pgUp) return`, `it.skip`, `it.todo`, `describe.only`, mock `pg.Pool` in `*-pg.test.ts` integration tests, or lower coverage/suite thresholds in `vitest.config.ts` or `scripts/ci/pg-gate.cjs`.
+5. **Zero Test Cheating or Guardrail Tampering:**
+   Never add `if (!pgUp) return`, `it.skip`, `it.todo`, `describe.only`, mock `pg.Pool` in `*-pg.test.ts` integration tests, install additional npm packages beyond `pg` / `@types/pg`, or edit `scripts/ci/check-upstream-diff.mjs`, `__tests__/postgres-architecture-guards.test.ts`, or `vitest.config.ts` thresholds (`scripts/ci/pg-gate.cjs` `EXPECTED_MIN_PG_SUITES` may only be ratcheted upward).
 
 ---
 

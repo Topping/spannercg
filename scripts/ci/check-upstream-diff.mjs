@@ -12,6 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,22 +21,28 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 export const MAX_UPSTREAM_ADDED_LOC = 120;
 
 /**
- * Upstream-tracked files permitted to have surgical hooks (`REQ-ISO-01`).
- * `.gitignore` is included only for `pg-results.json` if needed (+1 line).
+ * Upstream-tracked files permitted to have surgical hooks (`REQ-ISO-01`), mapped
+ * to their strict per-file added-LOC ceiling so no single choke point can absorb
+ * inline backend business logic instead of delegating to `src/backends/postgres/`.
  */
-export const ALLOWED_UPSTREAM_TOUCHPOINTS = new Set([
-  '.gitignore',
-  'package.json',
-  'package-lock.json',
-  'vitest.config.ts',
-  'src/db/connection-profile.ts',
-  'src/setup/global-config.ts',
-  'src/db/spanner-store.ts',
-  'src/registry/registry-store.ts',
-  'src/registry/job-ledger.ts',
-  'src/db/spanner-preflight.ts',
-  'src/bin/codegraph.ts',
-]);
+export const PER_FILE_MAX_ADDED_LOC = Object.freeze({
+  '.gitignore': 8,
+  'package.json': 15,
+  'package-lock.json': Infinity,
+  'vitest.config.ts': 5,
+  'src/db/connection-profile.ts': 55,
+  'src/setup/global-config.ts': 25,
+  'src/db/spanner-store.ts': 15,
+  'src/registry/registry-store.ts': 15,
+  'src/registry/job-ledger.ts': 20,
+  'src/db/spanner-preflight.ts': 20,
+  'src/bin/codegraph.ts': 35,
+});
+
+export const ALLOWED_UPSTREAM_TOUCHPOINTS = new Set(Object.keys(PER_FILE_MAX_ADDED_LOC));
+
+export const ALLOWED_EXTRA_RUNTIME_DEPS = new Set(['pg']);
+export const ALLOWED_EXTRA_DEV_DEPS = new Set(['@types/pg']);
 
 /**
  * Predicate for new files that are 100% owned by the PostgreSQL fork and must
@@ -170,9 +177,15 @@ export function checkUpstreamDiff(opts = {}) {
         );
         continue;
       }
+      const perFileCap = PER_FILE_MAX_ADDED_LOC[filePath];
+      if (Number.isFinite(perFileCap) && added > perFileCap) {
+        violations.push(
+          `[REQ-ISO-01] Per-file diff ceiling exceeded in ${filePath}: +${added} added LOC (max +${perFileCap} LOC; delegate logic into src/backends/postgres/)`
+        );
+      }
       const countedAdded = filePath === 'package-lock.json' ? 0 : added;
       totalAddedLoc += countedAdded;
-      touchpoints.push({ filePath, added, deleted, countedAdded });
+      touchpoints.push({ filePath, added, deleted, countedAdded, maxAdded: perFileCap });
     } else {
       if (!isAllowedForkOwnedNewFile(filePath)) {
         violations.push(
@@ -200,6 +213,94 @@ export function checkUpstreamDiff(opts = {}) {
     violations.push(
       `[REQ-ISO-01] Upstream diff budget exceeded: ${totalAddedLoc} added LOC across allowlisted upstream files (max ${MAX_UPSTREAM_ADDED_LOC} LOC)`
     );
+  }
+
+  // Structural npm package & metadata lock against mergeBase:package.json:
+  // Blocks adding ANY npm package other than `pg` and `@types/pg`, or mutating
+  // upstream dependency versions / package identity fields.
+  const basePkgRaw = git(['show', `${base.mergeBase}:package.json`], true);
+  if (basePkgRaw && fs.existsSync(path.join(ROOT, 'package.json'))) {
+    const basePkg = JSON.parse(basePkgRaw);
+    const currPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+
+    const immutableFields = [
+      'name',
+      'version',
+      'main',
+      'types',
+      'bin',
+      'files',
+      'engines',
+      'optionalDependencies',
+      'peerDependencies',
+      'overrides',
+      'workspaces',
+    ];
+    for (const field of immutableFields) {
+      if (JSON.stringify(currPkg[field]) !== JSON.stringify(basePkg[field])) {
+        violations.push(
+          `[REQ-ISO-03] Forbidden modification to package.json "${field}" relative to upstream/main`
+        );
+      }
+    }
+
+    const checkDepMap = (field, allowedExtras) => {
+      const baseDeps = basePkg[field] || {};
+      const currDeps = currPkg[field] || {};
+      for (const [dep, ver] of Object.entries(baseDeps)) {
+        if (currDeps[dep] !== ver) {
+          violations.push(
+            `[REQ-ISO-04] Forbidden change/removal of upstream ${field} "${dep}" (upstream="${ver}", current="${currDeps[dep]}")`
+          );
+        }
+      }
+      for (const dep of Object.keys(currDeps)) {
+        if (!(dep in baseDeps) && !allowedExtras.has(dep)) {
+          violations.push(
+            `[REQ-ISO-04] Unauthorized npm package "${dep}" added to package.json ${field} (only ${[...allowedExtras].join(', ')} allowed)`
+          );
+        }
+      }
+    };
+    checkDepMap('dependencies', ALLOWED_EXTRA_RUNTIME_DEPS);
+    checkDepMap('devDependencies', ALLOWED_EXTRA_DEV_DEPS);
+  }
+
+  // Structural package-lock.json native-addon / install-script lock against mergeBase:
+  const baseLockRaw = git(['show', `${base.mergeBase}:package-lock.json`], true);
+  if (baseLockRaw && fs.existsSync(path.join(ROOT, 'package-lock.json'))) {
+    const baseLock = JSON.parse(baseLockRaw);
+    const currLock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
+    const baseInstallPkgs = new Set(
+      Object.entries(baseLock.packages || {})
+        .filter(([k, v]) => k !== '' && Boolean(v?.hasInstallScript))
+        .map(([k]) => k)
+    );
+    for (const [k, v] of Object.entries(currLock.packages || {})) {
+      if (k !== '' && Boolean(v?.hasInstallScript) && !baseInstallPkgs.has(k)) {
+        violations.push(
+          `[REQ-ISO-04] Forbidden package with install/native-build script in package-lock.json: "${k}"`
+        );
+      }
+    }
+  }
+
+  // Structural vitest.config.ts anti-weakening guard:
+  const vitestCfgPath = path.join(ROOT, 'vitest.config.ts');
+  if (fs.existsSync(vitestCfgPath)) {
+    const vcfg = fs.readFileSync(vitestCfgPath, 'utf8');
+    if (
+      !/perFile:\s*true/.test(vcfg) ||
+      !/lines:\s*90\b/.test(vcfg) ||
+      !/functions:\s*90\b/.test(vcfg) ||
+      !/branches:\s*85\b/.test(vcfg) ||
+      !vcfg.includes("'src/backends/postgres/**/*.ts'") ||
+      !vcfg.includes("'src/setup/postgres.ts'")
+    ) {
+      violations.push(
+        '[REQ-SEC-03] Forbidden weakening of coverage thresholds or Postgres coverage includes in vitest.config.ts'
+      );
+    }
   }
 
   return {

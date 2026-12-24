@@ -197,9 +197,45 @@ describe('PostgreSQL fork architecture & security guards', () => {
     expect(pkg.scripts?.['verify:fork']).toContain('test:pg');
   });
 
-  it('REQ-ISO-01 & REQ-ISO-02: upstream touchpoint allowlist and <= 120 LOC diff budget hold', async () => {
+  it('REQ-ISO-01 & REQ-ISO-02: upstream touchpoint allowlist, npm package lock, coverage floor, and <= 120 LOC diff budget hold', async () => {
     const modPath = path.join(ROOT_DIR, 'scripts', 'ci', 'check-upstream-diff.mjs');
-    const { checkUpstreamDiff } = await import(modPath);
+    const {
+      checkUpstreamDiff,
+      MAX_UPSTREAM_ADDED_LOC,
+      ALLOWED_UPSTREAM_TOUCHPOINTS,
+      ALLOWED_EXTRA_RUNTIME_DEPS,
+      ALLOWED_EXTRA_DEV_DEPS,
+    } = await import(modPath);
+
+    // Cross-pin guardrail constants so an agent cannot silently widen the allowlist or budget
+    expect(MAX_UPSTREAM_ADDED_LOC).toBe(120);
+    expect([...ALLOWED_UPSTREAM_TOUCHPOINTS].sort()).toEqual([
+      '.gitignore',
+      'package-lock.json',
+      'package.json',
+      'src/bin/codegraph.ts',
+      'src/db/connection-profile.ts',
+      'src/db/spanner-preflight.ts',
+      'src/db/spanner-store.ts',
+      'src/registry/job-ledger.ts',
+      'src/registry/registry-store.ts',
+      'src/setup/global-config.ts',
+      'vitest.config.ts',
+    ]);
+    expect([...ALLOWED_EXTRA_RUNTIME_DEPS]).toEqual(['pg']);
+    expect([...ALLOWED_EXTRA_DEV_DEPS]).toEqual(['@types/pg']);
+
+    // Cross-pin install-script lock in package-lock.json (zero new native C++ addons beyond upstream baseline)
+    const lock = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package-lock.json'), 'utf-8'));
+    const pgInstallScriptPkgs = Object.entries(lock.packages ?? {})
+      .filter(
+        ([pkgPath, meta]) =>
+          /^node_modules\/pg(?:-|$)/.test(pkgPath) &&
+          Boolean((meta as { hasInstallScript?: boolean })?.hasInstallScript)
+      )
+      .map(([pkgPath]) => pkgPath);
+    expect(pgInstallScriptPkgs).toEqual([]);
+
     const result = checkUpstreamDiff({ allowMissingUpstream: true });
     if (!result.skipped) {
       expect(result.violations).toEqual([]);
