@@ -1,0 +1,105 @@
+# SpannerCG Self-Hosted PostgreSQL 18+ & PgBouncer Reference Stack
+#
+# Production-grade self-hosted deployment targeting PostgreSQL 18 (or 19) with
+# transaction-mode PgBouncer connection pooling (`REQ-PAR-02`, `REQ-AWS-01..02`).
+#
+# Security & operational defaults:
+#   1. Host ports bind strictly to loopback (`127.0.0.1`) by default so neither
+#      PostgreSQL (:5432) nor PgBouncer (:6432) is exposed to 0.0.0.0 / LAN.
+#   2. Zero hardcoded default passwords — Compose fails fast if POSTGRES_PASSWORD,
+#      SPANNERCG_WRITER_PASSWORD, SPANNERCG_READER_PASSWORD, or
+#      PGBOUNCER_AUTH_PASSWORD is unset. Copy `deploy/postgres/.env.example` to
+#      `deploy/.env` (`chmod 600 deploy/.env`) and generate random secrets first.
+#   3. `/docker-entrypoint-initdb.d/10-init-roles.sql` provisions non-superuser
+#      `spannercg_writer` (CI / indexing) and `spannercg_reader` (read-only
+#      attached engineers) roles with SCRAM-SHA-256 authentication.
+#
+# Usage:
+#   cp deploy/postgres/.env.example deploy/.env && chmod 600 deploy/.env
+#   # Edit deploy/.env with strong passwords (`openssl rand -base64 32`)
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.postgres.yml up -d
+
+name: spannercg-postgres
+
+services:
+  postgres:
+    image: postgres:${SPANNERCG_PG_IMAGE_TAG:-18-alpine}
+    restart: unless-stopped
+    shm_size: 256mb
+    ports:
+      - "127.0.0.1:${SPANNERCG_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env or environment}
+      POSTGRES_DB: ${POSTGRES_DB:-spannercg}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256 --encoding=UTF8 --locale=C"
+      PGDATA: /var/lib/postgresql/data/pgdata
+      SPANNERCG_WRITER_PASSWORD: ${SPANNERCG_WRITER_PASSWORD:?Set SPANNERCG_WRITER_PASSWORD in deploy/.env or environment}
+      SPANNERCG_READER_PASSWORD: ${SPANNERCG_READER_PASSWORD:?Set SPANNERCG_READER_PASSWORD in deploy/.env or environment}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:?Set PGBOUNCER_AUTH_PASSWORD in deploy/.env or environment}
+    command:
+      - "postgres"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+      - "-c"
+      - "shared_buffers=${SPANNERCG_PG_SHARED_BUFFERS:-512MB}"
+      - "-c"
+      - "work_mem=${SPANNERCG_PG_WORK_MEM:-32MB}"
+      - "-c"
+      - "maintenance_work_mem=${SPANNERCG_PG_MAINT_WORK_MEM:-256MB}"
+      - "-c"
+      - "max_connections=${SPANNERCG_PG_MAX_CONNECTIONS:-100}"
+    volumes:
+      - spannercg_pgdata:/var/lib/postgresql/data
+      - ./postgres/init-roles.sql:/docker-entrypoint-initdb.d/10-init-roles.sql:ro
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "pg_isready -U \"$${POSTGRES_USER:-postgres}\" -d \"$${POSTGRES_DB:-spannercg}\""
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - spannercg_net
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SPANNERCG_PGBOUNCER_PORT:-6432}:6432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-spannercg}
+      PGBOUNCER_AUTH_PASSWORD: ${PGBOUNCER_AUTH_PASSWORD:?Set PGBOUNCER_AUTH_PASSWORD in deploy/.env or environment}
+    volumes:
+      - ./postgres/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        escaped_pw=$$(printf '%s' "$$PGBOUNCER_AUTH_PASSWORD" | sed 's/"/""/g')
+        printf '"spannercg_pgbouncer" "%s"\n' "$$escaped_pw" > /tmp/userlist.txt
+        exec pgbouncer /etc/pgbouncer/pgbouncer.ini
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "pg_isready -h 127.0.0.1 -p 6432 -d \"$${POSTGRES_DB:-spannercg}\""
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+    networks:
+      - spannercg_net
+
+volumes:
+  spannercg_pgdata:
+    name: spannercg_pgdata
+
+networks:
+  spannercg_net:
+    driver: bridge
