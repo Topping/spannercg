@@ -457,6 +457,40 @@ describePg('spannercg setup --backend postgres (live PostgreSQL 18+)', () => {
     expect(
       fs.existsSync(globalConfigPath({ XDG_CONFIG_HOME: xdgConflict, APPDATA: xdgConflict }))
     ).toBe(false);
+
+    // 6. `spannercg setup --backend cloud` on a Postgres-configured machine routes to Cloud Spanner
+    // (invoking Cloud credential preflight, never hijacked by Postgres `config.json` or `SPANNERCG_POSTGRES_URL`):
+    const xdgCloudRoute = fs.mkdtempSync(path.join(tmpRoot, 'xdg-cloud-route-'));
+    const cloudRouteEnvObj = { XDG_CONFIG_HOME: xdgCloudRoute, APPDATA: xdgCloudRoute };
+    writeConnectionProfile(
+      {
+        backend: 'postgres',
+        postgresUrl: stripPostgresUrlCredentials(pgEnv.appUrl),
+        project: 'postgres',
+        instance: 'postgres',
+      },
+      { registryDatabase: 'codegraph-registry' },
+      cloudRouteEnvObj
+    );
+    const cloudRouteMarker = path.join(tmpRoot, 'cloud-route-gcloud.log');
+    const cloudRouteBin = createPoisonGcloudBin(
+      path.join(tmpRoot, 'cloud-route-bin'),
+      cloudRouteMarker
+    );
+    const cloudRouteRes = execCli(
+      ['setup', '--backend', 'cloud', '--project', 'gcp-proj', '--instance', 'gcp-inst'],
+      xdgCloudRoute,
+      {
+        env: {
+          PATH: `${cloudRouteBin}${path.delimiter}${process.env.PATH ?? ''}`,
+          SPANNERCG_POSTGRES_URL: pgEnv.appUrl,
+        },
+      }
+    );
+    expect(cloudRouteRes.status).not.toBe(0);
+    expect(fs.existsSync(cloudRouteMarker)).toBe(true);
+    expect(cloudRouteRes.combined).toContain('gcloud auth login');
+    expect(cloudRouteRes.combined).not.toContain(appPassword);
   }, 120_000);
 
   it('indexes a repo using only setup-persisted config.json + PGPASSWORD and serves secret-free portal telemetry (collectPortalData, status --json, status --html)', async () => {

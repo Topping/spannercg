@@ -37,6 +37,7 @@ import { globalConfigPath } from '../src/setup/global-config';
 import {
   createScopedPgPool,
   describePg,
+  quoteTestSchema,
   requirePg,
   type PgTestEnvironment,
 } from './helpers/pg-test-env';
@@ -123,6 +124,7 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
   let readerPassword = '';
   let connectCombinedOut = '';
   let preGrantConnectRes: { status: number; combined: string; cfgExists: boolean } | null = null;
+  let usageOnlyConnectRes: { status: number; combined: string; cfgExists: boolean } | null = null;
   const saved: Record<string, string | undefined> = {};
   const graphs: CodeGraph[] = [];
 
@@ -317,6 +319,44 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
           globalConfigPath({ XDG_CONFIG_HOME: preGrantXdg, APPDATA: preGrantXdg })
         ),
       };
+
+      // 2a-ii. Grant schema `USAGE` ONLY (without table `SELECT`) so preflight passes and
+      // `probePostgresRegistry` (`listRepos`) hits live `42501` -> `postgresProbeRemedy`:
+      const adminPool = createScopedPgPool(pgEnv.adminUrl, { max: 1 });
+      try {
+        await adminPool.query(
+          `GRANT USAGE ON SCHEMA ${quoteTestSchema(regSchema)} TO "${pgEnv.readerUser}"`
+        );
+      } finally {
+        await adminPool.end();
+      }
+
+      const usageOnlyXdg = path.join(tmpRoot, 'xdg-usage-only');
+      fs.mkdirSync(usageOnlyXdg, { recursive: true });
+      const usageOnlyConnect = execCli(
+        [
+          'connect',
+          '--backend',
+          'postgres',
+          '--postgres-url',
+          pgEnv.readerUrl,
+          '--registry-db',
+          REG_DB,
+        ],
+        {
+          env: {
+            XDG_CONFIG_HOME: usageOnlyXdg,
+            APPDATA: usageOnlyXdg,
+          },
+        }
+      );
+      usageOnlyConnectRes = {
+        status: usageOnlyConnect.status,
+        combined: usageOnlyConnect.combined,
+        cfgExists: fs.existsSync(
+          globalConfigPath({ XDG_CONFIG_HOME: usageOnlyXdg, APPDATA: usageOnlyXdg })
+        ),
+      };
     }
 
     // ── 2b. Platform Admin grants `USAGE` + `SELECT` ONLY on catalog + 2 repo schemas to `readerUser` ──
@@ -453,6 +493,17 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
         expect(preGrantConnectRes!.combined).not.toContain(readerPassword);
       }
       expect(preGrantConnectRes!.cfgExists).toBe(false);
+
+      // With schema `USAGE` granted but table `SELECT` omitted, `probePostgresRegistry` hits live
+      // `42501` on `repos`, surfaces `postgresProbeRemedy` (`GRANT SELECT ON ALL TABLES`), and writes NO `config.json`:
+      expect(usageOnlyConnectRes).not.toBeNull();
+      expect(usageOnlyConnectRes!.status).not.toBe(0);
+      expect(usageOnlyConnectRes!.combined).toContain('cannot read catalog schema');
+      expect(usageOnlyConnectRes!.combined).toContain('GRANT SELECT ON ALL TABLES IN SCHEMA');
+      if (readerPassword) {
+        expect(usageOnlyConnectRes!.combined).not.toContain(readerPassword);
+      }
+      expect(usageOnlyConnectRes!.cfgExists).toBe(false);
     }
   });
 

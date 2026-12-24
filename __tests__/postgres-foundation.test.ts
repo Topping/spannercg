@@ -281,6 +281,28 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(redactPostgresUrl('failed with ?pass%77ord=bare_enc_sec in query')).toBe(
       'failed with ?pass%77ord=*** in query'
     );
+    // Nested-`?` URLs (`??password=`, `?a?password=`, redirect URLs, `??pass%77ord=`) & linear-time ReDoS budget:
+    expect(redactPostgresUrl('postgresql://u@h/db??password=S3cr3t')).toBe(
+      'postgresql://u@h/db??password=***'
+    );
+    expect(redactPostgresUrl('postgresql://u@h/db?a?password=S3cr3t')).toBe(
+      'postgresql://u@h/db?a?password=***'
+    );
+    expect(redactPostgresUrl('https://h/p?redirect=https://x/y?password=S3cr3t')).toBe(
+      'https://h/p?redirect=https://x/y?password=***'
+    );
+    expect(redactPostgresUrl('postgresql://u@h/db??pass%77ord=S3cr3t')).toBe(
+      'postgresql://u@h/db??pass%77ord=***'
+    );
+    const t0Q = performance.now();
+    const manyQuestions = '?'.repeat(200_000);
+    expect(redactPostgresUrl(manyQuestions)).toBe(manyQuestions);
+    expect(performance.now() - t0Q).toBeLessThan(50);
+
+    const t0Pct = performance.now();
+    const manyPctSegments = ('?' + '%77'.repeat(4)).repeat(25_000);
+    expect(redactPostgresUrl(manyPctSegments)).toBe(manyPctSegments);
+    expect(performance.now() - t0Pct).toBeLessThan(50);
     expect(redactPostgresUrl('postgresql://cg_user@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user@db.internal:5432/spannercg'
     );

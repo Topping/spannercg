@@ -210,10 +210,8 @@ function redactPgUriRest(scheme: string, rest: string): string {
 
 const SENSITIVE_PG_QUERY_KEY_RE = /^(?:password|passwd|pwd|sslpassword)$/i;
 
-function isSensitivePgQueryKey(rawKey: string): boolean {
-  if (!rawKey) return false;
-  if (SENSITIVE_PG_QUERY_KEY_RE.test(rawKey)) return true;
-  if (!rawKey.includes('%')) return false;
+function isEncodedSensitivePgQueryKey(rawKey: string): boolean {
+  if (!rawKey || !rawKey.includes('%')) return false;
   try {
     return SENSITIVE_PG_QUERY_KEY_RE.test(decodeURIComponent(rawKey));
   } catch {
@@ -222,8 +220,10 @@ function isSensitivePgQueryKey(rawKey: string): boolean {
 }
 
 function hasSensitivePgQueryParam(querySlice: string): boolean {
-  for (const m of querySlice.matchAll(/[?&]([^=&#\s]+)=/g)) {
-    if (isSensitivePgQueryKey(m[1] ?? '')) return true;
+  if (/[?&](?:password|passwd|pwd|sslpassword)=/i.test(querySlice)) return true;
+  if (!querySlice.includes('%')) return false;
+  for (const m of querySlice.matchAll(/[?&]([^=?&#\s%]*%[0-9a-fA-F]{2}[^=?&#\s]*)=/g)) {
+    if (isEncodedSensitivePgQueryKey(m[1] ?? '')) return true;
   }
   return false;
 }
@@ -246,14 +246,23 @@ function redactQueryPasswordsInUri(
       return uri;
     }
   }
-  // Span across `@` and `#` (and across whitespace in single-URL mode) up to `&` or end.
-  // Decode percent-encoded parameter names (e.g. `?pass%77ord=secret`) safely before matching.
-  const paramPattern = opts?.allowWhitespace
-    ? /([?&])([^=&#\s]+)(=)([^&]*)/g
-    : /([?&])([^=&#\s]+)(=)([^&\s]*)/g;
-  return uri.replace(paramPattern, (full, sep: string, rawKey: string, eq: string) =>
-    isSensitivePgQueryKey(rawKey) ? `${sep}${rawKey}${eq}***` : full
-  );
+  // Pass A: fast literal match spanning `@` and `#` (and whitespace in single-URL mode) up to `&` or end.
+  const literalPattern = opts?.allowWhitespace
+    ? /([?&](?:password|passwd|pwd|sslpassword)=)([^&]*)/gi
+    : /([?&](?:password|passwd|pwd|sslpassword)=)([^&\s]*)/gi;
+  let scrubbed = uri.replace(literalPattern, '$1***');
+
+  // Pass B: strictly O(N) percent-encoded key pass (`?` and `%` excluded from prefix class so
+  // nested `?` never swallow subsequent params and repeated `?`/`%` never backtrack).
+  if (scrubbed.includes('%')) {
+    const encodedPattern = opts?.allowWhitespace
+      ? /([?&])([^=?&#\s%]*%[0-9a-fA-F]{2}[^=?&#\s]*)(=)([^&]*)/g
+      : /([?&])([^=?&#\s%]*%[0-9a-fA-F]{2}[^=?&#\s]*)(=)([^&\s]*)/g;
+    scrubbed = scrubbed.replace(encodedPattern, (full, sep: string, rawKey: string, eq: string) =>
+      isEncodedSensitivePgQueryKey(rawKey) ? `${sep}${rawKey}${eq}***` : full
+    );
+  }
+  return scrubbed;
 }
 
 function formatSafeParsedPostgresUrl(parsed: URL, dummyHost: boolean): string {
@@ -350,12 +359,19 @@ export function redactPostgresUrl(input: string): string {
     return `${lead}${userinfo.slice(0, colonIdx)}:***@${redactedAfter}`;
   });
 
-  // 2. Scrub any remaining bare query parameters (`?password=`, `?pass%77ord=`, `&sslpassword=`, spanning `#` and `@`)
+  // 2a. Scrub any remaining bare literal query parameters (`?password=`, `&sslpassword=`, spanning `#` and `@`)
   out = out.replace(
-    /([?&])([^=&#\s"'>`]+)(=)([^&\s"'>`]*)/g,
-    (full, sep: string, rawKey: string, eq: string) =>
-      isSensitivePgQueryKey(rawKey) ? `${sep}${rawKey}${eq}***` : full
+    /([?&](?:password|passwd|pwd|sslpassword)=)([^&\s"'>`]*)/gi,
+    '$1***'
   );
+  // 2b. Scrub percent-encoded bare query parameter keys (`?pass%77ord=`, `&sslpass%77ord=`) in O(N) time
+  if (out.includes('%')) {
+    out = out.replace(
+      /([?&])([^=?&#\s"'>`%]*%[0-9a-fA-F]{2}[^=?&#\s"'>`]*)(=)([^&\s"'>`]*)/g,
+      (full, sep: string, rawKey: string, eq: string) =>
+        isEncodedSensitivePgQueryKey(rawKey) ? `${sep}${rawKey}${eq}***` : full
+    );
+  }
 
   // 3. Linear-time O(N) libpq / DSN key=value scrubber (excludes URI `?`/`&` query params):
   //    - Zero backtracking (`[^'\\]` / `[^"\\]` disjoint from `\\`)

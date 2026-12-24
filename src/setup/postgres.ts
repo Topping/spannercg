@@ -377,19 +377,12 @@ function urlHasEmbeddedPassword(validatedUrl: string): boolean {
   return false;
 }
 
-function injectEphemeralPasswordIntoUrl(
-  validatedUrl: string,
-  password: string,
-  env: NodeJS.ProcessEnv
-): string {
+function injectEphemeralPasswordIntoUrl(validatedUrl: string, password: string): string {
   const { url, dummyHost } = parsePostgresWhatwgUrl(validatedUrl);
-  if (!url.username) {
-    url.username = (env.PGUSER?.trim() || 'postgres').replace(/%/g, '%25');
-  }
-  // WHATWG `URL`'s userinfo setter percent-encodes `@`, `#`, `/`, `:`, `?`, and spaces
-  // automatically, while leaving literal `%` untouched; pre-encoding `%` -> `%25`
-  // guarantees `decodeURIComponent(url.password)` in `pg-pool.ts` round-trips 100% losslessly.
-  url.password = password.replace(/%/g, '%25');
+  // Inject via the `password` query parameter rather than `url.username`/`url.password`
+  // so `?user=alice` is never shadowed by a synthesized username and empty-host Unix
+  // socket URIs (`postgresql:///db?host=/var/run/postgresql`) never drop userinfo.
+  url.searchParams.set('password', password);
   const serialized = url.toString();
   return dummyHost ? serialized.replace('@__cg_no_host__', '@') : serialized;
 }
@@ -420,7 +413,7 @@ async function promptMaskedPasswordIfNeeded(opts: {
   }
   return {
     cancelled: false,
-    authUrl: injectEphemeralPasswordIntoUrl(opts.validatedUrl, entered, opts.env),
+    authUrl: injectEphemeralPasswordIntoUrl(opts.validatedUrl, entered),
   };
 }
 
@@ -591,6 +584,9 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
       const message = redactPostgresError(err).message;
       prompt.error(message);
       return { status: 'invalid-url', message };
+    }
+    if (!rawUrl && existingIsPostgres) {
+      rawUrl = existing.postgresUrl ?? '';
     }
   }
 
@@ -1036,6 +1032,9 @@ export async function runPostgresConnect(
       const message = redactPostgresError(err).message;
       prompt.error(message);
       return { status: 'invalid-url', message };
+    }
+    if (!rawUrl && existingIsPostgres) {
+      rawUrl = existing.postgresUrl ?? '';
     }
   }
 

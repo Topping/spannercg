@@ -37,6 +37,7 @@ import {
   type PgPreflightQueryClient,
 } from '../src/backends/postgres/postgres-preflight';
 import { asPostgresBackendError } from '../src/backends/postgres/postgres-graph-store';
+import { decomposePostgresPoolConfig } from '../src/backends/postgres/pg-pool';
 import {
   globalConfigPath,
   readGlobalConfig,
@@ -1277,7 +1278,39 @@ describe('cross-backend switching, ambient PG* TTY precedence, masked password p
       'postgresql://ambient_user@ambient-local.internal:5439/ambient_db'
     );
 
-    // 5. Invalid ambient PGPORT in nonInteractive fresh run fails cleanly with invalid-url:
+    // 5. Non-interactive `reconfigure: true` without explicit URL or ambient PG* falls back to `existing.postgresUrl`:
+    const rSetupReconfFallback = await runPostgresSetup({
+      prompt: makePrompter([]).prompt,
+      readConfig: () => existingCfg,
+      writeProfile: () => '/tmp/cfg/config.json',
+      reconfigure: true,
+      nonInteractive: true,
+      checkPreflight: async (o) => {
+        expect(o.postgresUrl).toBe(existingCfg.postgresUrl);
+        return { ok: true, serverVersion: '18.7' };
+      },
+      bootstrapRegistry: async () => ({ repoCount: 2 }),
+      env: {},
+    });
+    expect(rSetupReconfFallback.status).toBe('complete');
+    expect(rSetupReconfFallback.postgresUrl).toBe(existingCfg.postgresUrl);
+
+    const rConnectReconfFallback = await runPostgresConnect({
+      prompt: makePrompter([]).prompt,
+      readConfig: () => existingCfg,
+      writeProfile: () => '/tmp/cfg/config.json',
+      reconfigure: true,
+      nonInteractive: true,
+      probe: async (coords) => {
+        expect(coords.postgresUrl).toBe(existingCfg.postgresUrl);
+        return { ok: true, repoCount: 2 };
+      },
+      env: {},
+    });
+    expect(rConnectReconfFallback.status).toBe('complete');
+    expect(rConnectReconfFallback.postgresUrl).toBe(existingCfg.postgresUrl);
+
+    // 6. Invalid ambient PGPORT in nonInteractive fresh run fails cleanly with invalid-url:
     expect(
       (
         await runPostgresSetup({
@@ -1303,7 +1336,7 @@ describe('cross-backend switching, ambient PG* TTY precedence, masked password p
   });
 
   it('prompts via masked prompt.password in interactive mode when no password is in URL/env, while stripping secrets before writing config.json', async () => {
-    // 1. Setup with masked password containing `@`, `#`, `%`, `!` (URL has no username -> defaults username to PGUSER / postgres for authUrl, single-encodes special chars, keeps sanitizedUrl clean):
+    // 1. Setup with masked password containing `@`, `#`, `%`, `!` (injected via `?password=`, never synthesizes `url.username`, keeps sanitizedUrl clean):
     const writtenSetup: unknown[] = [];
     const maskedSetup = makePrompter(
       ['postgresql://pg.acme.internal:5432/spannercg', 'codegraph-registry', 'Masked@Secret#42%9!'],
@@ -1318,13 +1351,15 @@ describe('cross-backend switching, ambient PG* TTY precedence, masked password p
       },
       checkPreflight: async (o) => {
         const parsedAuth = new URL(o.postgresUrl);
-        expect(decodeURIComponent(parsedAuth.username)).toBe('postgres');
-        expect(decodeURIComponent(parsedAuth.password)).toBe('Masked@Secret#42%9!');
+        expect(parsedAuth.username).toBe('');
+        expect(parsedAuth.searchParams.get('password')).toBe('Masked@Secret#42%9!');
+        const decomposed = decomposePostgresPoolConfig(o.postgresUrl, { env: {} });
+        expect(decomposed.poolConfig.password).toBe('Masked@Secret#42%9!');
         return { ok: true, serverVersion: '18.7' };
       },
       bootstrapRegistry: async (coords) => {
         const parsedAuth = new URL(coords.postgresUrl!);
-        expect(decodeURIComponent(parsedAuth.password)).toBe('Masked@Secret#42%9!');
+        expect(parsedAuth.searchParams.get('password')).toBe('Masked@Secret#42%9!');
         return { repoCount: 0 };
       },
       env: {},
@@ -1334,6 +1369,53 @@ describe('cross-backend switching, ambient PG* TTY precedence, masked password p
     expect(JSON.stringify(writtenSetup)).not.toContain('Masked');
     expect(maskedSetup.log.some((l) => l.startsWith('password:'))).toBe(true);
     expect(maskedSetup.log.join('\n')).not.toContain('Masked');
+
+    // 1b. `?user=alice` URL + masked password preserves `user: 'alice'` (never shadowed by synthesized `url.username`)
+    // and strips `?password=` while preserving `?user=alice` on persisted `config.json`:
+    const queryUserPrompt = makePrompter(
+      ['postgresql://db.internal:5432/cg?user=alice', 'codegraph-registry', 'AliceMaskedPw!'],
+      { withPassword: true }
+    );
+    const rQueryUser = await runPostgresConnect({
+      prompt: queryUserPrompt.prompt,
+      readConfig: () => ({}),
+      writeProfile: () => '/tmp/cfg/config.json',
+      probe: async (coords) => {
+        const decomposed = decomposePostgresPoolConfig(coords.postgresUrl!, { env: {} });
+        expect(decomposed.poolConfig.user).toBe('alice');
+        expect(decomposed.poolConfig.password).toBe('AliceMaskedPw!');
+        return { ok: true, repoCount: 1 };
+      },
+      env: {},
+    });
+    expect(rQueryUser.status).toBe('complete');
+    expect(rQueryUser.postgresUrl).toBe('postgresql://db.internal:5432/cg?user=alice');
+
+    // 1c. Empty-host Unix-socket URLs (`postgresql:///cg?host=/var/run/postgresql` and `postgresql://alice@/cg?host=/var/run/postgresql`)
+    // retain the masked password via `?password=` without WHATWG empty-hostname userinfo drop:
+    for (const [sockInput, expectedUser] of [
+      ['postgresql:///cg?host=/var/run/postgresql', 'postgres'],
+      ['postgresql://alice@/cg?host=/var/run/postgresql', 'alice'],
+    ] as const) {
+      const sockPrompt = makePrompter([sockInput, 'codegraph-registry', 'SockMaskedPw#7'], {
+        withPassword: true,
+      });
+      const rSock = await runPostgresConnect({
+        prompt: sockPrompt.prompt,
+        readConfig: () => ({}),
+        writeProfile: () => '/tmp/cfg/config.json',
+        probe: async (coords) => {
+          const decomposed = decomposePostgresPoolConfig(coords.postgresUrl!, { env: {} });
+          expect(decomposed.poolConfig.host).toBe('/var/run/postgresql');
+          expect(decomposed.poolConfig.user).toBe(expectedUser);
+          expect(decomposed.poolConfig.password).toBe('SockMaskedPw#7');
+          return { ok: true, repoCount: 0 };
+        },
+        env: {},
+      });
+      expect(rSock.status).toBe('complete');
+      expect(rSock.postgresUrl).not.toContain('SockMaskedPw');
+    }
 
     // 2. Connect with empty masked password submission (trust/peer/.pgpass mode):
     const emptyPwConnect = makePrompter(
