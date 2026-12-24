@@ -253,6 +253,10 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(
       redactPostgresUrl('postgresql://a:sec1@b/c failed; fallback postgresql://u:sec2@d/e?password=Pass#2024')
     ).toBe('postgresql://a:***@b/c failed; fallback postgresql://u:***@d/e?password=***');
+    expect(redactPostgresUrl('postgresql://u@h/db?password=my pass')).toBe(
+      'postgresql://u@h/db?password=***'
+    );
+    expect(redactPostgresUrl('-postgres://u:secret@h/db')).toBe('-postgres://u:***@h/db');
 
     // libpq key=value including `sslpassword`
     expect(
@@ -428,6 +432,16 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       'space secret',
       /whitespace in URL/
     );
+    assertRejectedWithoutSecret(
+      'postgresql://u@h/db?password=my pass',
+      'my pass',
+      /whitespace/
+    );
+    assertRejectedWithoutSecret(
+      'postgresql://u@h/db?password=my secret_word',
+      'secret_word',
+      /whitespace/
+    );
 
     // stripPostgresUrlCredentials strips userinfo + password/passwd/pwd/sslpassword and FAILS CLOSED on malformed inputs
     expect(
@@ -449,6 +463,8 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
       ['postgresql://app@db:5432/app?password=P@secretTail', 'secretTail'],
       ['postgresql://app@db:5432/app?sslpassword=a@b#c', 'b#c'],
       ['postgresql://app@db/app?password=Pass#2024', '2024'],
+      ['postgresql://u@h/db?password=my pass', 'my pass'],
+      ['postgresql://u@h/db?password=my secret_word', 'secret_word'],
     ] as const) {
       let stripErr: unknown;
       expect(() => {
