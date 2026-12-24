@@ -14,9 +14,10 @@
 const fs = require('fs');
 const path = require('path');
 
-// Phase 1B floor: 3 (`harness-smoke-pg.test.ts`, `postgres-pool-pg.test.ts`, `postgres-graph-store-pg.test.ts`).
-// Ratchet upward in Phase 1, Phase 2, and Phase 3 as `*-pg.test.ts` suites land.
-const EXPECTED_MIN_PG_SUITES = 3;
+// Phase 1C floor: 7 (`harness-smoke-pg.test.ts`, `postgres-pool-pg.test.ts`, `postgres-graph-store-pg.test.ts`,
+// `registry-plumbing-pg.test.ts`, `registry-data-plane-pg.test.ts`, `registry-ledger-pg.test.ts`, `phase1-gate-pg.test.ts`).
+// Ratchet upward in Phase 2 and Phase 3 as `*-pg.test.ts` suites land.
+const EXPECTED_MIN_PG_SUITES = 7;
 
 const reportPath = process.argv[2] || 'pg-results.json';
 const mode = process.argv[3] || 'deterministic';

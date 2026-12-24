@@ -66,7 +66,7 @@ import {
   toConnectionProfile,
 } from '../src/db/connection-profile';
 import { defaultSpannerDatabaseId } from '../src/db/spanner-config';
-import { preflightSpanner } from '../src/db/spanner-preflight';
+import { authErrorHint, classifySpannerError, preflightSpanner } from '../src/db/spanner-preflight';
 import { SpannerStore } from '../src/db/spanner-store';
 import { SpannerBackendError } from '../src/errors';
 import {
@@ -86,6 +86,21 @@ import {
   resolvePgUnnestByteBudget,
   withPgTransientRetry,
 } from '../src/backends/postgres/postgres-graph-store';
+import {
+  DEFAULT_PG_JOB_RETENTION_MS,
+  PostgresJobLedger,
+  resolvePgJobRetentionMs,
+} from '../src/backends/postgres/postgres-job-ledger';
+import {
+  MIN_PG_SERVER_VERSION_NUM,
+  classifyPostgresPreflightError,
+  postgresAuthErrorHint,
+  preflightPostgres,
+} from '../src/backends/postgres/postgres-preflight';
+import {
+  PostgresRegistryStore,
+  openPostgresRegistryStore,
+} from '../src/backends/postgres/postgres-registry-store';
 import { POSTGRES_TYPE_CONFORMANCE_VERIFIED } from '../src/backends/postgres/type-conformance';
 import { RegistryStore } from '../src/registry/registry-store';
 import {
@@ -845,10 +860,10 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
     expect(() => toConnectionProfile({ backend: 'postgres' })).toThrow(/requires "postgresUrl"/);
   });
 
-  it('dispatches SpannerStore to PostgresGraphStore while RegistryStore and preflightSpanner fail closed without loading GCP Spanner/ADC', async () => {
+  it('dispatches SpannerStore, RegistryStore, and preflightSpanner to PostgreSQL adapters without loading GCP Spanner/ADC', async () => {
     const savedAdc = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     process.env.GOOGLE_APPLICATION_CREDENTIALS = '/nonexistent/spannercg-no-adc.json';
-    const pgUrl = 'postgresql://cg_user@127.0.0.1:5432/spannercg';
+    const pgUrl = 'postgresql://cg_user@127.0.0.1:1/spannercg';
     try {
       const pgCoords = {
         backend: 'postgres' as const,
@@ -873,25 +888,181 @@ describe('connection-profile, global-config & zero-GCP-egress store/preflight gu
         })
       ).toThrow(/requires backend: "postgres"/);
 
-      expect(() => RegistryStore.open(pgCoords)).toThrow(
-        /PostgreSQL registry store adapter not yet wired/
+      const openedReg = RegistryStore.open({
+        backend: 'postgres',
+        instance: 'postgres',
+        database: 'codegraph-registry',
+        postgresUrl: pgUrl,
+      });
+      expect(openedReg).toBeInstanceOf(PostgresRegistryStore);
+      expect((openedReg as unknown as PostgresRegistryStore).postgresJobLedger).toBeInstanceOf(
+        PostgresJobLedger
       );
-      await expect(RegistryStore.create(pgCoords)).rejects.toThrow(
-        /PostgreSQL registry store adapter not yet wired/
-      );
-      await expect(RegistryStore.openOrCreate(pgCoords)).rejects.toThrow(
-        /PostgreSQL registry store adapter not yet wired/
-      );
+      await expect(
+        openedReg.runTransaction(async () => 'never')
+      ).rejects.toThrow(/does not execute GoogleSQL SpannerRwTransaction/);
+      await openedReg.close();
+      await expect(openedReg.listRepos()).rejects.toThrow(/is closed/);
+
+      expect(() =>
+        openPostgresRegistryStore({
+          backend: 'cloud',
+          instance: 'inst-1',
+        })
+      ).toThrow(/requires backend: "postgres"/);
+      expect(() =>
+        RegistryStore.open({
+          ...pgCoords,
+          database: 'public',
+        })
+      ).toThrow(/Invalid PostgreSQL registry schema slug/);
+
       // preflightSpanner honors its "Never throws — failures land in .error" contract without touching GCP!
       const preflightRes = await preflightSpanner(pgCoords);
       expect(preflightRes.ok).toBe(false);
       expect(preflightRes.checked).toBe(true);
-      expect(preflightRes.error).toMatch(/PostgreSQL preflight not yet wired/);
+      expect(preflightRes.error).toMatch(/Could not reach PostgreSQL/);
     } finally {
       await closePostgresPool(pgUrl);
       if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;
     }
+  });
+
+  it('preflightPostgres & error classifiers cover skip-env, PG < 18 version floor, schema checks, auth hints, and secret redaction', async () => {
+    const pgCoords = {
+      backend: 'postgres' as const,
+      instance: 'postgres',
+      database: 'cg-acme-repo',
+      postgresUrl: 'postgresql://cg_user:top_secret_pw@127.0.0.1:5432/spannercg',
+    };
+
+    // 1. SPANNERCG_SKIP_SPANNER_PREFLIGHT=1 bypasses network checks cleanly
+    const skipped = await preflightPostgres(pgCoords, {
+      env: { SPANNERCG_SKIP_SPANNER_PREFLIGHT: '1' },
+    });
+    expect(skipped).toEqual({
+      checked: false,
+      ok: true,
+      instanceExists: false,
+      databaseExists: false,
+      hasGraph: false,
+    });
+
+    // 2. Non-postgres backend config rejected cleanly without throwing
+    const wrongBackend = await preflightPostgres({
+      backend: 'omni',
+      instance: 'default',
+      database: 'cg-acme-repo',
+      endpoint: '127.0.0.1:15000',
+    });
+    expect(wrongBackend.ok).toBe(false);
+    expect(wrongBackend.error).toMatch(/requires backend="postgres"/);
+
+    // 3. Invalid postgresUrl config rejected with redacted error
+    const badUrl = await preflightPostgres({
+      backend: 'postgres',
+      instance: 'postgres',
+      database: 'cg-acme-repo',
+      postgresUrl: 'http://cg_user:leak_me@127.0.0.1:5432/db',
+    });
+    expect(badUrl.ok).toBe(false);
+    expect(badUrl.error).toMatch(/PostgreSQL configuration error/);
+    expect(badUrl.error).not.toContain('leak_me');
+
+    // 4. Server version < 180000 rejected cleanly
+    expect(MIN_PG_SERVER_VERSION_NUM).toBe(180_000);
+    const oldPg = await preflightPostgres(pgCoords, {
+      env: {},
+      pool: {
+        query: async () => ({ rows: [{ ver_num: 170004, ver_str: '17.4' }] as never }),
+      },
+    });
+    expect(oldPg.ok).toBe(false);
+    expect(oldPg.instanceExists).toBe(true);
+    expect(oldPg.error).toMatch(/PostgreSQL 18 or newer is required.*17\.4/);
+
+    // 5. Server version >= 180000 with existing schema + undefined project_metadata table -> hasGraph=false, ok=true
+    let callIdx = 0;
+    const emptySchemaRes = await preflightPostgres(pgCoords, {
+      env: {},
+      pool: {
+        query: async () => {
+          callIdx++;
+          if (callIdx === 1) return { rows: [{ ver_num: 180007, ver_str: '18.7' }] as never };
+          if (callIdx === 2) return { rows: [{ one: 1 }] as never };
+          throw Object.assign(new Error('relation project_metadata does not exist'), {
+            code: '42P01',
+          });
+        },
+      },
+    });
+    expect(emptySchemaRes).toEqual({
+      checked: true,
+      ok: true,
+      instanceExists: true,
+      databaseExists: true,
+      hasGraph: false,
+    });
+
+    // 6. Existing schema where reading project_metadata fails with 42501 permission denied -> ok=false
+    let permIdx = 0;
+    const permDeniedRes = await preflightPostgres(pgCoords, {
+      env: {},
+      pool: {
+        query: async () => {
+          permIdx++;
+          if (permIdx === 1) return { rows: [{ ver_num: 190000, ver_str: '19.0' }] as never };
+          if (permIdx === 2) return { rows: [{ one: 1 }] as never };
+          throw Object.assign(
+            new Error('permission denied for schema at postgresql://u:pw_leak@127.0.0.1:5432/db'),
+            { code: '42501' }
+          );
+        },
+      },
+    });
+    expect(permDeniedRes.ok).toBe(false);
+    expect(permDeniedRes.error).toMatch(/Insufficient PostgreSQL privileges/);
+    expect(permDeniedRes.error).not.toContain('pw_leak');
+
+    // 7. Auth & error classification helpers + integration into authErrorHint / classifySpannerError
+    expect(postgresAuthErrorHint(null)).toBeNull();
+    const pwErr = Object.assign(
+      new Error('password authentication failed for user "cg" at postgres://cg:s3cr3t@host:5432/db'),
+      { code: '28P01', grpcCode: 16 }
+    );
+    expect(authErrorHint(pwErr)).toMatch(/PostgreSQL authentication failed/);
+    expect(authErrorHint(pwErr)).not.toMatch(/gcloud auth/);
+    expect(authErrorHint(pwErr)).not.toContain('s3cr3t');
+
+    const cmdErr = new Error('SPANNERCG_POSTGRES_PASSWORD_CMD failed with exit code 1.');
+    expect(postgresAuthErrorHint(cmdErr)).toMatch(/dynamic password command failed/);
+
+    expect(
+      classifyPostgresPreflightError(
+        Object.assign(new Error('database "missing" does not exist'), { code: '3D000' }),
+        pgCoords
+      )
+    ).toMatch(/CREATE DATABASE/);
+    expect(
+      classifyPostgresPreflightError(
+        Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }),
+        pgCoords
+      )
+    ).toMatch(/timed out/);
+    expect(
+      classifySpannerError(
+        Object.assign(new Error('unexpected failure postgres://u:sec@h:5432/d'), { code: 'XX000' }),
+        pgCoords
+      )
+    ).toSatisfy((msg: string) => msg.includes('PostgreSQL preflight failed') && !msg.includes('sec'));
+
+    // 8. resolvePgJobRetentionMs defaults to 90 days and honors positive numeric override
+    expect(resolvePgJobRetentionMs({})).toBe(DEFAULT_PG_JOB_RETENTION_MS);
+    expect(resolvePgJobRetentionMs({ SPANNERCG_PG_JOB_RETENTION_MS: '60000' })).toBe(60_000);
+    expect(resolvePgJobRetentionMs({ SPANNERCG_PG_JOB_RETENTION_MS: 'bad' })).toBe(
+      DEFAULT_PG_JOB_RETENTION_MS
+    );
   });
 });
 

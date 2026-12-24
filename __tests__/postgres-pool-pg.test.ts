@@ -454,9 +454,27 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
         database: seamSchema,
         postgresUrl: pgEnv.appUrl,
       };
+      const pfMissing = await preflightSpanner(stubCfg);
+      expect(pfMissing).toEqual({
+        checked: true,
+        ok: true,
+        instanceExists: true,
+        databaseExists: false,
+        hasGraph: false,
+      });
+
       const pgGraph = await SpannerStore.create(stubCfg);
       try {
         expect(await pgGraph.getMetadata('schema_version')).toBeNull();
+        await pgGraph.setMetadata('schema_version', '1');
+        const pfStamped = await preflightSpanner(stubCfg);
+        expect(pfStamped).toEqual({
+          checked: true,
+          ok: true,
+          instanceExists: true,
+          databaseExists: true,
+          hasGraph: true,
+        });
         const reopened = SpannerStore.open(stubCfg);
         expect(await reopened.getNodeAndEdgeCount()).toEqual({ nodes: 0, edges: 0 });
         await reopened.close();
@@ -464,15 +482,20 @@ describePg('Phase 1A PostgreSQL pool, DDL assets, COLLATE "C", TLS fallback & li
       } finally {
         await pgGraph.close();
       }
-      expect(() => RegistryStore.open(stubCfg)).toThrow(
-        /PostgreSQL registry store adapter not yet wired/
-      );
-      await expect(RegistryStore.create(stubCfg)).rejects.toThrow(
-        /PostgreSQL registry store adapter not yet wired/
-      );
-      const pfRes = await preflightSpanner(stubCfg);
-      expect(pfRes.ok).toBe(false);
-      expect(pfRes.error).toMatch(/PostgreSQL preflight not yet wired/);
+
+      const regStubCfg = {
+        backend: 'postgres' as const,
+        instance: 'postgres',
+        database: `reg-p1c-${process.pid % 10000}`,
+        postgresUrl: pgEnv.appUrl,
+      };
+      const pgReg = await RegistryStore.openOrCreate(regStubCfg);
+      try {
+        expect(await pgReg.listRepos()).toEqual([]);
+        await pgReg.dropDatabase();
+      } finally {
+        await pgReg.close();
+      }
     } finally {
       if (savedAdc === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
       else process.env.GOOGLE_APPLICATION_CREDENTIALS = savedAdc;

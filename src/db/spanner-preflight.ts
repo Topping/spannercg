@@ -39,6 +39,7 @@ import {
   recordProfileRpcError,
 } from './spanner-client';
 import { SpannerStore } from './spanner-store';
+import { classifyPostgresPreflightError, postgresAuthErrorHint, preflightPostgres } from '../backends/postgres/postgres-preflight';
 
 export interface SpannerPreflightResult {
   /** Network checks ran (false when skipped via env). */
@@ -63,6 +64,7 @@ const GRPC = { DEADLINE_EXCEEDED: 4, NOT_FOUND: 5, PERMISSION_DENIED: 7, UNAUTHE
  * user knows whether they're expired or never signed in.
  */
 export function authErrorHint(err: unknown): string | null {
+  const pgHint = postgresAuthErrorHint(err); if (pgHint) return pgHint;
   const code = (err as { grpcCode?: number; code?: number })?.grpcCode ?? (err as { code?: number })?.code;
   const msg = err instanceof Error ? err.message : String(err);
   // Expired sign-in / org reauth session policy: the OAuth token endpoint
@@ -84,6 +86,7 @@ export function classifySpannerError(
   err: unknown,
   cfg: { backend?: SpannerBackendKind; gcpProjectId?: string; instance: string; database?: string; endpoint?: string }
 ): string {
+  if (cfg.backend === 'postgres') return classifyPostgresPreflightError(err, cfg);
   const isOmni = isOmniConfig(cfg);
   if (!isOmni) {
     const authHint = authErrorHint(err);
@@ -125,7 +128,7 @@ export async function preflightSpanner(cfg: SpannerBackendConfig): Promise<Spann
     databaseExists: false,
     hasGraph: false,
   };
-  if (cfg.backend === 'postgres') return { ...out, error: 'PostgreSQL preflight not yet wired (Phase 3A).' };
+  if (cfg.backend === 'postgres') return preflightPostgres(cfg);
   if (process.env.SPANNERCG_SKIP_SPANNER_PREFLIGHT === '1') {
     return { ...out, checked: false, ok: true };
   }

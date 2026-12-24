@@ -16,7 +16,11 @@
  */
 
 import type { SpannerStore } from '../../db/spanner-store';
+import type { JobLedger } from '../../registry/job-ledger';
+import type { RegistryStore } from '../../registry/registry-store';
 import type { PostgresGraphStore } from './postgres-graph-store';
+import type { PostgresJobLedger } from './postgres-job-ledger';
+import type { PostgresRegistryStore } from './postgres-registry-store';
 
 /**
  * Structural projection of all `public` instance members of `T` with methods
@@ -92,6 +96,24 @@ export type PostgresGraphStoreSurfaceCheck = [
       : false
   >,
   AssertTrue<ExactMemberParity<PostgresGraphStore, SpannerStore> extends true ? true : false>,
+];
+
+export type PostgresRegistryStoreSurfaceCheck = [
+  AssertTrue<IsAssignable<PublicSurface<PostgresRegistryStore>, PublicSurface<RegistryStore>>>,
+  AssertTrue<
+    MissingSurfaceKeys<PostgresRegistryStore, PublicSurface<RegistryStore>> extends never
+      ? true
+      : false
+  >,
+  AssertTrue<ExactMemberParity<PostgresRegistryStore, RegistryStore> extends true ? true : false>,
+];
+
+export type PostgresJobLedgerSurfaceCheck = [
+  AssertTrue<IsAssignable<PublicSurface<PostgresJobLedger>, PublicSurface<JobLedger>>>,
+  AssertTrue<
+    MissingSurfaceKeys<PostgresJobLedger, PublicSurface<JobLedger>> extends never ? true : false
+  >,
+  AssertTrue<ExactMemberParity<PostgresJobLedger, JobLedger> extends true ? true : false>,
 ];
 
 export const POSTGRES_TYPE_CONFORMANCE_VERIFIED = true as const;

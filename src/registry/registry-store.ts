@@ -52,6 +52,7 @@ import {
   runBatchWriteChunkWithRetry,
   type GroupTargetMeta,
 } from '../db/batch-budget';
+import { createPostgresRegistryStore, openOrCreatePostgresRegistryStore, openPostgresRegistryStore } from '../backends/postgres/postgres-registry-store';
 
 /**
  * Sentinel `registry_files.fingerprint` written before flushing split data
@@ -214,7 +215,7 @@ export class RegistryStore {
   }
 
   static open(cfg: RegistryConfig): RegistryStore {
-    if (cfg.backend === 'postgres') throw new Error('PostgreSQL registry store adapter not yet wired (Phase 1C).');
+    if (cfg.backend === 'postgres') return openPostgresRegistryStore(cfg) as unknown as RegistryStore;
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(cfg);
     const client = createSpannerClient(profile, { mod });
@@ -224,7 +225,7 @@ export class RegistryStore {
 
   /** Create the registry database (schema included) and open a store on it. */
   static async create(cfg: RegistryConfig): Promise<RegistryStore> {
-    if (cfg.backend === 'postgres') throw new Error('PostgreSQL registry store adapter not yet wired (Phase 1C).');
+    if (cfg.backend === 'postgres') return (await createPostgresRegistryStore(cfg)) as unknown as RegistryStore;
     const mod = loadSpannerModule();
     const profile = toConnectionProfile(cfg);
     const client = createSpannerClient(profile, { mod });
@@ -243,6 +244,7 @@ export class RegistryStore {
   /** Open, creating the database when it doesn't exist (NOT_FOUND probe —
    *  same pattern as openOrCreateSpannerStore). */
   static async openOrCreate(cfg: RegistryConfig): Promise<RegistryStore> {
+    if (cfg.backend === 'postgres') return (await openOrCreatePostgresRegistryStore(cfg)) as unknown as RegistryStore;
     const store = RegistryStore.open(cfg);
     try {
       await store.q('SELECT 1 AS one FROM repos LIMIT 1');
