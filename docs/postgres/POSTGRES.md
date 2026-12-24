@@ -15,7 +15,7 @@ The full operator & engineer runbook for deploying and running SpannerCG on **Po
   - [`../../deploy/postgres/.env.example`](../../deploy/postgres/.env.example) — Secret generation template (`deploy/.env`).
 - **AWS RDS for PostgreSQL 18 / Aurora PostgreSQL & AWS RDS Proxy:**
   - [`../../deploy/aws-rds/rds-reference.tf`](../../deploy/aws-rds/rds-reference.tf) — Reference Terraform (`postgres18` parameter group with `rds.force_ssl = 1`, encrypted Multi-AZ RDS with `iam_database_authentication_enabled = true`, AWS RDS Proxy with `require_tls = true` & `iam_auth = "REQUIRED"`, and IAM policies).
-  - [`../../deploy/aws-rds/bootstrap.sql`](../../deploy/aws-rds/bootstrap.sql) — One-time `rds_superuser` bootstrap creating `spannercg`, granting `rds_iam` to `spannercg_writer` and `spannercg_reader`, and setting `ALTER DEFAULT PRIVILEGES`.
+  - [`../../deploy/aws-rds/bootstrap.sql`](../../deploy/aws-rds/bootstrap.sql) — One-time `rds_superuser` bootstrap creating `spannercg`, configuring `ALTER DEFAULT PRIVILEGES`, and provisioning `spannercg_writer` and `spannercg_reader` for either direct RDS `rds_iam` auth or AWS RDS Proxy `SECRETS` backend auth.
   - [`../../deploy/aws-rds/iam-policy-writer.json`](../../deploy/aws-rds/iam-policy-writer.json) & [`../../deploy/aws-rds/iam-policy-reader.json`](../../deploy/aws-rds/iam-policy-reader.json) — Least-privilege `rds-db:connect` IAM policies.
 
 ---

@@ -122,7 +122,15 @@ resource "aws_security_group" "spannercg_pg" {
   }
 
   egress {
-    description = "Internal RDS Proxy / Secrets Manager egress"
+    description = "Self-egress for RDS Proxy -> RDS PostgreSQL backend pool"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    self        = true
+  }
+
+  egress {
+    description = "Internal RDS Proxy / Secrets Manager HTTPS egress"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
@@ -253,6 +261,13 @@ resource "aws_db_proxy" "spannercg" {
   vpc_subnet_ids         = var.private_subnet_ids
   vpc_security_group_ids = [aws_security_group.spannercg_pg.id]
 
+  # Clients authenticate to RDS Proxy exclusively via 15-minute IAM DB auth tokens
+  # (`iam_auth = "REQUIRED"`), while RDS Proxy authenticates its backend pool to the
+  # RDS instance via Secrets Manager SCRAM-SHA-256 secrets (`auth_scheme = "SECRETS"`).
+  # IMPORTANT: When `enable_rds_proxy = true`, pass those Secrets Manager passwords
+  # (`SPANNERCG_WRITER_PASSWORD` / `SPANNERCG_READER_PASSWORD`) to `bootstrap.sql`
+  # so `rds_iam` is NOT granted on the backend PostgreSQL roles (on RDS PostgreSQL,
+  # `rds_iam` disables password logins required by RDS Proxy's backend pool).
   dynamic "auth" {
     for_each = toset(var.proxy_role_secret_arns)
     content {

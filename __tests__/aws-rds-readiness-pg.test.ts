@@ -339,11 +339,11 @@ async function bootTlsEnforcedPgCluster(baseDir: string): Promise<TlsPgCluster> 
 
   const hbaContent = [
     '# Simulate AWS RDS rds.force_ssl = 1 (reject plaintext TCP, require TLS + SCRAM):',
-    'local   all             all                                     scram-sha-256',
-    'hostnossl all           all             127.0.0.1/32            reject',
-    'hostnossl all           all             ::1/128                 reject',
-    'hostssl   all           all             127.0.0.1/32            scram-sha-256',
-    'hostssl   all           all             ::1/128                 scram-sha-256',
+    '# Uses `all` for client CIDR so both local loopback (127.0.0.1 / ::1) and Docker',
+    '# bridge NAT gateways (172.17.0.1 in -p 127.0.0.1:<port>:5432 CI fallback) match.',
+    'local     all             all                                     scram-sha-256',
+    'hostnossl all             all             all                     reject',
+    'hostssl   all             all             all                     scram-sha-256',
     '',
   ].join('\n');
 
@@ -1411,36 +1411,50 @@ describePg(
       });
 
       // 3. Transaction-Pooler Session-State Discipline (`REQ-AWS-02`):
-      //    Run a multi-operation graph + registry + job-ledger + search workload over a pool,
-      //    then inspect ALL pooled connections to prove:
+      //    Run a multi-operation graph + registry + job-ledger + search workload over the
+      //    EXACT shared singleton `pg.Pool` (`SPANNERCG_PG_POOL_MAX=4`, zero `{ max }` option
+      //    override so `PostgresGraphStore`, `PostgresRegistryStore`, and `disciplinePool`
+      //    resolve the identical cacheKey!), then inspect ALL pooled connections to prove:
       //      - 0 lingering session `pg_prepared_statements`
       //      - 0 lingering session `advisory` locks in `pg_locks`
       //      - unmodified `search_path`
+      const savedDiscPoolMax = process.env.SPANNERCG_PG_POOL_MAX;
       await closeAllPostgresPools();
-      const disciplinePool = getSharedPostgresPool(pgEnv.appUrl, { max: 4 });
-      const baselineSp = (
-        await disciplinePool.query<{ sp: string }>("SELECT current_setting('search_path') AS sp")
-      ).rows[0]!.sp;
+      process.env.SPANNERCG_PG_POOL_MAX = '4';
 
       const discRegDb = `reg-disc-${runTag}`;
       const discGraphDb = `cg-disc-${runTag}`;
       const discRepoId = `acme/disc-${runTag}`;
       cleanupSchemasOnPgEnv.push(discGraphDb, toPgRegistrySchema(discRegDb));
 
-      const dReg = await RegistryStore.openOrCreate({
-        backend: 'postgres',
-        instance: 'postgres',
-        database: discRegDb,
-        postgresUrl: pgEnv.appUrl,
-      });
-      const dGraph = await SpannerStore.create({
-        backend: 'postgres',
-        instance: 'postgres',
-        database: discGraphDb,
-        postgresUrl: pgEnv.appUrl,
-      });
+      let dReg: RegistryStore | null = null;
+      let dGraph: SpannerStore | null = null;
 
       try {
+        const disciplinePool = getSharedPostgresPool(pgEnv.appUrl);
+        const baselineSp = (
+          await disciplinePool.query<{ sp: string }>(
+            "SELECT current_setting('search_path') AS sp"
+          )
+        ).rows[0]!.sp;
+
+        dReg = await RegistryStore.openOrCreate({
+          backend: 'postgres',
+          instance: 'postgres',
+          database: discRegDb,
+          postgresUrl: pgEnv.appUrl,
+        });
+        dGraph = await SpannerStore.create({
+          backend: 'postgres',
+          instance: 'postgres',
+          database: discGraphDb,
+          postgresUrl: pgEnv.appUrl,
+        });
+
+        // Prove stores share the EXACT same singleton `disciplinePool` (`cacheKey` `&m=4`):
+        expect(getActivePostgresPoolCount()).toBe(1);
+        expect(getSharedPostgresPool(pgEnv.appUrl)).toBe(disciplinePool);
+
         await dGraph.setMetadata('schema_version', '1');
         await dGraph.storeFileBundles([
           {
@@ -1502,7 +1516,9 @@ describePg(
           },
         ]);
 
-        // Exercise neighborhood CTE (`SET LOCAL statement_timeout`), FTS search, and SearchShim:
+        // Exercise `getStats` (4 concurrent queries -> populates all 4 pool slots!),
+        // neighborhood CTE (`SET LOCAL statement_timeout`), FTS search, and SearchShim:
+        expect((await dGraph.getStats()).nodeCount).toBe(2);
         const hood = await dGraph.gqlNeighborhoodIdsMulti(['fn:entryA'], 2);
         expect(hood).toContain('fn:calleeB');
         expect((await dGraph.searchNodes('entryA')).length).toBeGreaterThan(0);
@@ -1570,8 +1586,13 @@ describePg(
           ).toBe(true);
         }
 
-        // Simultaneously check out 4 connections from `disciplinePool` so we inspect
-        // EVERY pooled backend session rather than hitting the same idle socket 4 times:
+        // Verify the exact single shared pool executed the workload (`activeCount === 1`, `totalCount >= 1`):
+        expect(getActivePostgresPoolCount()).toBe(1);
+        expect(disciplinePool.totalCount).toBeGreaterThanOrEqual(1);
+        expect(disciplinePool.idleCount).toBe(disciplinePool.totalCount);
+
+        // Simultaneously check out all 4 slots of `disciplinePool` (`max = 4`) so we inspect
+        // EVERY pooled backend session that executed the workload:
         const clients = await Promise.all([
           disciplinePool.connect(),
           disciplinePool.connect(),
@@ -1601,10 +1622,13 @@ describePg(
           for (const c of clients) c.release();
         }
       } finally {
-        await dGraph.dropDatabase().catch(() => undefined);
-        await dReg.dropDatabase().catch(() => undefined);
-        await dGraph.close();
-        await dReg.close();
+        await dGraph?.dropDatabase().catch(() => undefined);
+        await dReg?.dropDatabase().catch(() => undefined);
+        await dGraph?.close().catch(() => undefined);
+        await dReg?.close().catch(() => undefined);
+        await closeAllPostgresPools();
+        if (savedDiscPoolMax === undefined) delete process.env.SPANNERCG_PG_POOL_MAX;
+        else process.env.SPANNERCG_PG_POOL_MAX = savedDiscPoolMax;
       }
 
       // 4. Zero `gcloud` invocations and zero non-loopback egress violations (`REQ-SEC-03`):

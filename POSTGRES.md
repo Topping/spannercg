@@ -114,10 +114,18 @@ On an existing Ubuntu 26.04 / Debian / RHEL PostgreSQL 18 or 19 cluster:
 1. **Create the `spannercg` database and run the least-privilege role bootstrap** as `postgres`:
 
    ```bash
-   psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE spannercg ENCODING 'UTF8';"
+   umask 077
+   SPANNERCG_WRITER_PASSWORD="$(openssl rand -base64 32)"
+   SPANNERCG_READER_PASSWORD="$(openssl rand -base64 32)"
+   export SPANNERCG_WRITER_PASSWORD SPANNERCG_READER_PASSWORD
 
-   SPANNERCG_WRITER_PASSWORD="$(openssl rand -base64 32)" \
-   SPANNERCG_READER_PASSWORD="$(openssl rand -base64 32)" \
+   # Optional: persist generated credentials to a 0600 root/operator secret file (never stdout):
+   cat > "$HOME/.config/spannercg/pg-roles.env" <<EOF
+   SPANNERCG_WRITER_PASSWORD=${SPANNERCG_WRITER_PASSWORD}
+   SPANNERCG_READER_PASSWORD=${SPANNERCG_READER_PASSWORD}
+   EOF
+
+   psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE spannercg ENCODING 'UTF8';"
    psql -U postgres -d spannercg -v ON_ERROR_STOP=1 \
      -f deploy/postgres/init-roles.sql
    ```
@@ -126,7 +134,7 @@ On an existing Ubuntu 26.04 / Debian / RHEL PostgreSQL 18 or 19 cluster:
 
    ```bash
    export PGSSLROOTCERT="/etc/ssl/certs/postgres-ca.pem"
-   export PGPASSWORD="<writer-password>"
+   export PGPASSWORD="$SPANNERCG_WRITER_PASSWORD"
 
    spannercg setup --backend postgres \
      --postgres-url "postgresql://spannercg_writer@pg.internal.example.com:5432/spannercg?sslmode=verify-full"
@@ -143,7 +151,7 @@ On an existing Ubuntu 26.04 / Debian / RHEL PostgreSQL 18 or 19 cluster:
 | File | Purpose |
 |---|---|
 | [`deploy/aws-rds/rds-reference.tf`](deploy/aws-rds/rds-reference.tf) | Reference Terraform provisioning `postgres18` parameter group (`rds.force_ssl = 1`, `password_encryption = scram-sha-256`, `work_mem = 32768` kB, `maintenance_work_mem = 262144` kB), encrypted Multi-AZ RDS instance (`iam_database_authentication_enabled = true`), optional AWS RDS Proxy (`require_tls = true`, `iam_auth = "REQUIRED"`), and least-privilege IAM policies. |
-| [`deploy/aws-rds/bootstrap.sql`](deploy/aws-rds/bootstrap.sql) | One-time SQL bootstrap run by `postgres` (`rds_superuser`) creating database `spannercg`, enabling `pg_trgm`, creating passwordless IAM roles `spannercg_writer` and `spannercg_reader` (`GRANT rds_iam`), and configuring `ALTER DEFAULT PRIVILEGES`. |
+| [`deploy/aws-rds/bootstrap.sql`](deploy/aws-rds/bootstrap.sql) | One-time SQL bootstrap run by `postgres` (`rds_superuser`) creating database `spannercg`, enabling `pg_trgm`, configuring `ALTER DEFAULT PRIVILEGES`, and provisioning `spannercg_writer` + `spannercg_reader` for either direct RDS IAM auth (`GRANT rds_iam`) or AWS RDS Proxy `SECRETS` backend auth. |
 | [`deploy/aws-rds/iam-policy-writer.json`](deploy/aws-rds/iam-policy-writer.json) | IAM policy (`rds-db:connect`) for CI OIDC / ECS indexer roles authenticating as `spannercg_writer`. |
 | [`deploy/aws-rds/iam-policy-reader.json`](deploy/aws-rds/iam-policy-reader.json) | IAM policy (`rds-db:connect`) for developer AWS SSO roles authenticating as `spannercg_reader`. |
 
@@ -160,14 +168,23 @@ export PGSSLROOTCERT="$HOME/.config/spannercg/rds-global-bundle.pem"
 ### Step 2: Run one-time database & IAM-role bootstrap (`rds_superuser`)
 
 ```bash
+# Topology A — Direct to AWS RDS / Aurora endpoint (passwordless rds_iam roles):
+psql "postgresql://postgres@<rds-instance-endpoint>:5432/postgres?sslmode=verify-full" \
+  -v ON_ERROR_STOP=1 \
+  -f deploy/aws-rds/bootstrap.sql
+
+# Topology B — Fronted by AWS RDS Proxy (`enable_rds_proxy = true` in rds-reference.tf):
+SPANNERCG_WRITER_PASSWORD="<writer-secret-from-secrets-manager>" \
+SPANNERCG_READER_PASSWORD="<reader-secret-from-secrets-manager>" \
 psql "postgresql://postgres@<rds-instance-endpoint>:5432/postgres?sslmode=verify-full" \
   -v ON_ERROR_STOP=1 \
   -f deploy/aws-rds/bootstrap.sql
 ```
 
-> **Direct RDS IAM vs. RDS Proxy Auth:**
-> - **Direct to RDS / Aurora endpoint:** `spannercg_writer` and `spannercg_reader` need **zero static passwords** — `GRANT rds_iam` in `bootstrap.sql` validates `aws rds generate-db-auth-token` tokens natively.
-> - **Through AWS RDS Proxy (`aws_db_proxy`):** Clients still authenticate to RDS Proxy using 15-minute IAM tokens (`iam_auth = "REQUIRED"`), while RDS Proxy authenticates its backend pool to RDS via AWS Secrets Manager (`proxy_role_secret_arns` in `rds-reference.tf`). If deploying RDS Proxy, store a rotated SCRAM password for `spannercg_writer` and `spannercg_reader` in Secrets Manager alongside `GRANT rds_iam`.
+> **Direct RDS `rds_iam` vs. AWS RDS Proxy `SECRETS` Backend Auth:**
+> On AWS RDS / Aurora PostgreSQL, **`rds_iam` and SCRAM password login are mutually exclusive per database role** (granting `rds_iam` disables password authentication for that role):
+> - **Topology A — Direct to RDS / Aurora endpoint:** Run `bootstrap.sql` with `SPANNERCG_WRITER_PASSWORD` and `SPANNERCG_READER_PASSWORD` unset. `spannercg_writer` and `spannercg_reader` carry `GRANT rds_iam` and **zero static passwords** — RDS validates 15-minute `aws rds generate-db-auth-token` tokens natively.
+> - **Topology B — Through AWS RDS Proxy (`aws_db_proxy`):** Clients **still** authenticate to RDS Proxy exclusively with 15-minute IAM tokens (`iam_auth = "REQUIRED"` + `rds-db:connect`), while RDS Proxy authenticates its backend pool to the RDS instance via AWS Secrets Manager (`auth_scheme = "SECRETS"`, `proxy_role_secret_arns` in `rds-reference.tf`). Pass those Secrets Manager passwords (`SPANNERCG_WRITER_PASSWORD` / `SPANNERCG_READER_PASSWORD`) when running `bootstrap.sql` so backend SCRAM authentication is enabled and `rds_iam` is not attached to the backend PostgreSQL roles.
 
 ### Step 3: Configure Dynamic 15-Minute IAM Token Rotation (`SPANNERCG_POSTGRES_PASSWORD_CMD`)
 

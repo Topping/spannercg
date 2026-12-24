@@ -51,10 +51,14 @@ BEGIN;
 
 SET LOCAL password_encryption = 'scram-sha-256';
 
+-- Bind psql env vars into transaction-local GUCs silently (`set_config` returns
+-- the new value, so project `IS NOT NULL` AND discard output to `/dev/null` so
+-- plaintext passwords are NEVER echoed to container or terminal logs).
 SELECT
-  pg_catalog.set_config('spannercg.writer_pw', :'writer_password', true),
-  pg_catalog.set_config('spannercg.reader_pw', :'reader_password', true),
-  pg_catalog.set_config('spannercg.pgbouncer_pw', :'pgbouncer_password', true);
+  pg_catalog.set_config('spannercg.writer_pw', :'writer_password', true) IS NOT NULL AS writer_cfg,
+  pg_catalog.set_config('spannercg.reader_pw', :'reader_password', true) IS NOT NULL AS reader_cfg,
+  pg_catalog.set_config('spannercg.pgbouncer_pw', :'pgbouncer_password', true) IS NOT NULL AS pgb_cfg
+\g /dev/null
 
 -- 1. Harden default public schema & install optional built-in pg_trgm extension.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -186,10 +190,11 @@ BEGIN
 END
 $pgb_grant$;
 
--- Clear transient transaction-local password GUCs before commit.
+-- Clear transient transaction-local password GUCs silently before commit.
 SELECT
-  pg_catalog.set_config('spannercg.writer_pw', '', true),
-  pg_catalog.set_config('spannercg.reader_pw', '', true),
-  pg_catalog.set_config('spannercg.pgbouncer_pw', '', true);
+  pg_catalog.set_config('spannercg.writer_pw', '', true) IS NOT NULL AS writer_cleared,
+  pg_catalog.set_config('spannercg.reader_pw', '', true) IS NOT NULL AS reader_cleared,
+  pg_catalog.set_config('spannercg.pgbouncer_pw', '', true) IS NOT NULL AS pgb_cleared
+\g /dev/null
 
 COMMIT;

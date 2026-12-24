@@ -160,10 +160,31 @@ describe('Phase 4 PostgreSQL deployment templates & operational runbook', () => 
     expect(selfHostedSql).toContain('AND NOT r.rolsuper');
     expect(selfHostedSql).toContain('REVOKE ALL ON FUNCTION pgbouncer.get_auth(TEXT) FROM PUBLIC');
 
-    // AWS RDS IAM passwordless auth: grants rds_iam and embeds zero static passwords
+    // Password-binding `set_config(...)` queries MUST project `IS NOT NULL` and discard
+    // psql tuple output via `\g /dev/null` so plaintext passwords NEVER echo to logs!
+    for (const [label, sql] of [
+      ['deploy/postgres/init-roles.sql', selfHostedSql],
+      ['deploy/aws-rds/bootstrap.sql', rdsSql],
+    ] as const) {
+      const setConfigCalls = sql.match(/pg_catalog\.set_config\([^)]+\)/g) ?? [];
+      expect(setConfigCalls.length, label).toBeGreaterThanOrEqual(4);
+      for (const line of sql.split('\n')) {
+        if (line.includes('pg_catalog.set_config(')) {
+          expect(line, `${label}: set_config must project IS NOT NULL`).toMatch(
+            /pg_catalog\.set_config\([^)]+\)\s+IS\s+NOT\s+NULL\b/
+          );
+        }
+      }
+      expect((sql.match(/^\\g\s+\/dev\/null\s*$/gm) ?? []).length, label).toBe(2);
+    }
+
+    // AWS RDS bootstrap supports BOTH Topology A (direct RDS passwordless `rds_iam`)
+    // AND Topology B (RDS Proxy `SECRETS` SCRAM backend auth with `REVOKE rds_iam`),
+    // and embeds zero hardcoded password literals:
     expect(rdsSql).toContain('GRANT rds_iam TO spannercg_writer');
     expect(rdsSql).toContain('GRANT rds_iam TO spannercg_reader');
-    expect(rdsSql).not.toMatch(/\bPASSWORD\b/i);
+    expect(rdsSql).toContain('REVOKE rds_iam FROM spannercg_writer, spannercg_reader');
+    expect(rdsSql).not.toMatch(/PASSWORD\s+'[^']+'/i);
   });
 
   it('AWS RDS IAM policy JSON files are strictly valid and least-privilege scoped (zero wildcard resources)', () => {
@@ -217,6 +238,15 @@ describe('Phase 4 PostgreSQL deployment templates & operational runbook', () => 
     expect(tf).toContain('iam_auth                  = "REQUIRED"');
     expect(tf).toContain('aws rds generate-db-auth-token');
     expect(tf).toContain('sslmode=verify-full');
+
+    // Security group must permit BOTH self-ingress AND self-egress on TCP 5432 so
+    // AWS RDS Proxy can reach the backend RDS PostgreSQL instance:
+    expect(tf).toMatch(
+      /ingress\s*\{[^}]*from_port\s*=\s*5432[^}]*to_port\s*=\s*5432[^}]*self\s*=\s*true[^}]*\}/s
+    );
+    expect(tf).toMatch(
+      /egress\s*\{[^}]*from_port\s*=\s*5432[^}]*to_port\s*=\s*5432[^}]*self\s*=\s*true[^}]*\}/s
+    );
   });
 
   it('POSTGRES.md and docs/postgres/POSTGRES.md stay synchronized with implementation knobs, sslmodes, and valid file links', () => {
