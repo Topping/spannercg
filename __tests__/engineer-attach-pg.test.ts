@@ -122,6 +122,7 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
   let appPassword = '';
   let readerPassword = '';
   let connectCombinedOut = '';
+  let preGrantConnectRes: { status: number; combined: string; cfgExists: boolean } | null = null;
   const saved: Record<string, string | undefined> = {};
   const graphs: CodeGraph[] = [];
 
@@ -287,8 +288,38 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
       }
     }
 
-    // ── 2. Platform Admin grants `USAGE` + `SELECT` ONLY on catalog + 2 repo schemas to `readerUser` ──
+    // ── 2a. BEFORE granting reader schema access, verify `spannercg connect` under `readerUrl` fails cleanly without writing config.json ──
     const regSchema = toPgRegistrySchema(REG_DB);
+    if (pgEnv.canManageRoles) {
+      const preGrantXdg = path.join(tmpRoot, 'xdg-pre-grant');
+      fs.mkdirSync(preGrantXdg, { recursive: true });
+      const deniedConnect = execCli(
+        [
+          'connect',
+          '--backend',
+          'postgres',
+          '--postgres-url',
+          pgEnv.readerUrl,
+          '--registry-db',
+          REG_DB,
+        ],
+        {
+          env: {
+            XDG_CONFIG_HOME: preGrantXdg,
+            APPDATA: preGrantXdg,
+          },
+        }
+      );
+      preGrantConnectRes = {
+        status: deniedConnect.status,
+        combined: deniedConnect.combined,
+        cfgExists: fs.existsSync(
+          globalConfigPath({ XDG_CONFIG_HOME: preGrantXdg, APPDATA: preGrantXdg })
+        ),
+      };
+    }
+
+    // ── 2b. Platform Admin grants `USAGE` + `SELECT` ONLY on catalog + 2 repo schemas to `readerUser` ──
     await pgEnv.grantReaderSchemaAccess(regSchema);
     await pgEnv.grantReaderSchemaAccess(GRAPH_DB);
     await pgEnv.grantReaderSchemaAccess(SIBLING_GRAPH_DB);
@@ -410,6 +441,19 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
     expect(
       fs.existsSync(globalConfigPath({ XDG_CONFIG_HOME: missingXdg, APPDATA: missingXdg }))
     ).toBe(false);
+
+    // Before `grantReaderSchemaAccess(regSchema)`, `connect` under `readerUrl` fails non-zero with
+    // GRANT USAGE + GRANT SELECT remediation and writes NO `config.json`:
+    if (pgEnv.canManageRoles) {
+      expect(preGrantConnectRes).not.toBeNull();
+      expect(preGrantConnectRes!.status).not.toBe(0);
+      expect(preGrantConnectRes!.combined).toContain('GRANT USAGE ON SCHEMA');
+      expect(preGrantConnectRes!.combined).toContain('GRANT SELECT ON ALL TABLES IN SCHEMA');
+      if (readerPassword) {
+        expect(preGrantConnectRes!.combined).not.toContain(readerPassword);
+      }
+      expect(preGrantConnectRes!.cfgExists).toBe(false);
+    }
   });
 
   it('spannercg repos & status succeed under least-privilege readerUrl via non-secret config.json + PGPASSWORD', () => {
@@ -598,9 +642,12 @@ describePg('engineer-attach E2E over live PostgreSQL (least-privilege readerUrl)
           permErr = e;
         }
         expect((permErr as { grpcCode?: number })?.grpcCode).toBe(7);
-        expect(String((permErr as Error)?.message)).toMatch(/insufficient PostgreSQL privileges/i);
+        const permMsg = String((permErr as Error)?.message);
+        expect(permMsg).toMatch(/insufficient PostgreSQL privileges/i);
+        expect(permMsg).toContain('GRANT USAGE ON SCHEMA');
+        expect(permMsg).toContain('GRANT SELECT ON ALL TABLES IN SCHEMA');
         if (readerPassword) {
-          expect(String((permErr as Error)?.message)).not.toContain(readerPassword);
+          expect(permMsg).not.toContain(readerPassword);
         }
       } finally {
         await restrictedStore.close().catch(() => undefined);

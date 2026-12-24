@@ -118,7 +118,9 @@ export function writeGlobalConfig(next: GlobalSpannerConfig, env: NodeJS.Process
     }
   }
 
-  const merged = { ...rawExisting, ...(next.postgresUrl !== undefined ? { ...next, postgresUrl: stripPostgresUrlCredentials(next.postgresUrl) } : next) };
+  const isPg = next.backend === 'postgres' || (next.backend === undefined && next.instance === undefined && next.endpoint === undefined && (next.postgresUrl !== undefined || rawExisting.backend === 'postgres'));
+  const pgUrl = isPg ? (next.postgresUrl !== undefined ? stripPostgresUrlCredentials(next.postgresUrl) : typeof rawExisting.postgresUrl === 'string' ? stripPostgresUrlCredentials(rawExisting.postgresUrl) : undefined) : undefined;
+  const merged = { ...rawExisting, ...next, postgresUrl: pgUrl };
   // Drop undefined so the file stays clean.
   const clean = Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined));
   const p = globalConfigPath(env);

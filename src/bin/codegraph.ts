@@ -955,6 +955,7 @@ program
     if (mode === 'connect') {
       await runConnectFlow({
         reconfigure: opts.reconfigure,
+        backend: opts.backend || 'cloud',
         project: opts.project,
         instance: opts.instance,
         registryDatabase: opts.registryDb,

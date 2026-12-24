@@ -18,10 +18,15 @@ import {
   buildPostgresUrlFromDiscrete,
   postgresProbeRemedy,
   probePostgresRegistry,
+  resolvePostgresConnectNonInteractive,
+  resolvePostgresSetupNonInteractive,
   runPostgresConnect,
   runPostgresSetup,
+  tryHandlePostgresConnectCli,
+  tryHandlePostgresSetupCli,
   validatePostgresConnectFlags,
   validatePostgresSetupFlags,
+  type ClackImporter,
   type PostgresConnectDeps,
   type PostgresPrompter,
   type PostgresSetupDeps,
@@ -36,14 +41,17 @@ import {
   globalConfigPath,
   readGlobalConfig,
   writeConnectionProfile,
+  writeGlobalConfig,
   type GlobalSpannerConfig,
 } from '../src/setup/global-config';
+import { resolveConnectionProfile } from '../src/db/connection-profile';
+import { runEngineerSetup } from '../src/setup/engineer';
 import { authErrorHint } from '../src/db/spanner-preflight';
 import type { RegistryConfig } from '../src/registry/registry-store';
 
 function makePrompter(
   script: Array<string | boolean | typeof POSTGRES_CANCEL>,
-  opts?: { omitNote?: boolean }
+  opts?: { omitNote?: boolean; withPassword?: boolean }
 ) {
   const log: string[] = [];
   const notes: Array<{ body: string; title?: string }> = [];
@@ -72,6 +80,14 @@ function makePrompter(
             notes.push({ body, title });
           },
         }),
+    ...(opts?.withPassword
+      ? {
+          password: async (o) => {
+            log.push(`password:${o.message}`);
+            return next() as string | symbol;
+          },
+        }
+      : {}),
     text: async (o) => {
       log.push(`text:${o.message}`);
       initialValues.push(o.initialValue);
@@ -1042,5 +1058,514 @@ describe('runPostgresConnect, postgresProbeRemedy & probePostgresRegistry', () =
     if (!badProbe.ok) {
       expect(badProbe.message).not.toContain('probe_secret_pw');
     }
+  });
+});
+
+describe('cross-backend switching, ambient PG* TTY precedence, masked password prompt & CLI adapters', () => {
+  it('switches Postgres -> Cloud via runEngineerSetup/writeGlobalConfig and Omni -> Postgres cleanly without corrupting config.json', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-pg-xswitch-'));
+    const env: NodeJS.ProcessEnv = { XDG_CONFIG_HOME: tmpDir, APPDATA: tmpDir };
+    try {
+      // 1. Start on Postgres:
+      writeConnectionProfile(
+        {
+          backend: 'postgres',
+          postgresUrl: 'postgresql://cg_user:never_save_pw@pg.acme.internal:5432/spannercg',
+          project: 'postgres',
+          instance: 'postgres',
+        },
+        { registryDatabase: 'team-reg' },
+        env
+      );
+      // Partial metadata update on Postgres preserves stripped postgresUrl:
+      writeGlobalConfig({ registryDatabase: 'team-reg-v2' }, env);
+      expect(readGlobalConfig(env)).toEqual({
+        backend: 'postgres',
+        postgresUrl: 'postgresql://cg_user@pg.acme.internal:5432/spannercg',
+        registryDatabase: 'team-reg-v2',
+      });
+
+      // 2. End-to-end `runEngineerSetup` switching Postgres -> Cloud (which spreads `{ ...existing, backend: 'cloud' }`):
+      const engPrompt = makePrompter([]);
+      const engRes = await runEngineerSetup({
+        prompt: engPrompt.prompt,
+        readConfig: () => readGlobalConfig(env),
+        writeConfig: (next) => writeGlobalConfig(next, env),
+        activeAccounts: async () => ['dev@acme.com'],
+        probe: async () => ({ ok: true, repoCount: 3 }),
+        project: 'acme-cloud-proj',
+        instance: 'cg-cloud-inst',
+        nonInteractive: true,
+      });
+      expect(engRes.status).toBe('complete');
+
+      const cloudDisk = JSON.parse(fs.readFileSync(globalConfigPath(env), 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      expect(cloudDisk).toEqual({
+        backend: 'cloud',
+        project: 'acme-cloud-proj',
+        instance: 'cg-cloud-inst',
+        registryDatabase: 'team-reg-v2',
+      });
+      expect(cloudDisk).not.toHaveProperty('postgresUrl');
+      expect(resolveConnectionProfile(env)).toEqual({
+        profile: {
+          backend: 'cloud',
+          project: 'acme-cloud-proj',
+          instance: 'cg-cloud-inst',
+        },
+        source: 'file',
+        registryDatabase: 'team-reg-v2',
+      });
+
+      // 3. Also verify legacy `wizard.ts`-style write without explicit `backend: 'cloud'`:
+      writeConnectionProfile(
+        {
+          backend: 'postgres',
+          postgresUrl: 'postgresql://cg_user@pg.acme.internal:5432/spannercg',
+          project: 'postgres',
+          instance: 'postgres',
+        },
+        { registryDatabase: 'team-reg-v2' },
+        env
+      );
+      writeGlobalConfig(
+        {
+          ...readGlobalConfig(env),
+          backend: undefined,
+          project: 'acme-wiz-proj',
+          instance: 'cg-wiz-inst',
+        },
+        env
+      );
+      const wizDisk = JSON.parse(fs.readFileSync(globalConfigPath(env), 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      expect(wizDisk).not.toHaveProperty('postgresUrl');
+      expect(wizDisk).not.toHaveProperty('backend');
+      expect(resolveConnectionProfile(env)?.profile).toEqual({
+        backend: 'cloud',
+        project: 'acme-wiz-proj',
+        instance: 'cg-wiz-inst',
+      });
+
+      // 4. Omni -> Postgres nonInteractive switch logs notice and clears `endpoint` on disk:
+      writeConnectionProfile(
+        {
+          backend: 'omni',
+          endpoint: 'localhost:15000',
+          project: 'default',
+          instance: 'default',
+        },
+        { registryDatabase: 'omni-reg' },
+        env
+      );
+      const omniSwitchPrompt = makePrompter([]);
+      const omniToPg = await runPostgresSetup({
+        prompt: omniSwitchPrompt.prompt,
+        readConfig: () => readGlobalConfig(env),
+        writeProfile: (p, o) => writeConnectionProfile(p, o, env),
+        postgresUrl: 'postgresql://cg_writer:secret_omni_sw@pg.acme.internal:5432/spannercg',
+        registryDatabase: 'main-reg',
+        nonInteractive: true,
+        checkPreflight: async () => ({ ok: true, serverVersion: '18.7' }),
+        bootstrapRegistry: async () => ({ repoCount: 0 }),
+        env,
+      });
+      expect(omniToPg.status).toBe('complete');
+      expect(omniSwitchPrompt.log.join('\n')).toContain(
+        'Switching machine configuration from local Spanner Omni (omni @ localhost:15000) to PostgreSQL.'
+      );
+      const pgDisk = JSON.parse(fs.readFileSync(globalConfigPath(env), 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      expect(pgDisk).toEqual({
+        backend: 'postgres',
+        postgresUrl: 'postgresql://cg_writer@pg.acme.internal:5432/spannercg',
+        registryDatabase: 'main-reg',
+      });
+      expect(pgDisk).not.toHaveProperty('endpoint');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps ambient discrete PG* env from forcing nonInteractive on a TTY or overriding persisted config.json without --reconfigure', async () => {
+    const ambientPgEnv: NodeJS.ProcessEnv = {
+      PGHOST: 'ambient-local.internal',
+      PGPORT: '5439',
+      PGDATABASE: 'ambient_db',
+      PGUSER: 'ambient_user',
+    };
+
+    // 1. On a TTY, ambient PGHOST does NOT force nonInteractive:
+    expect(resolvePostgresSetupNonInteractive({}, ambientPgEnv, true, false)).toBe(false);
+    expect(resolvePostgresSetupNonInteractive({}, ambientPgEnv, true, true)).toBe(false);
+    expect(resolvePostgresConnectNonInteractive({}, ambientPgEnv, true)).toBe(false);
+    // Explicit URL or non-TTY DOES force nonInteractive:
+    expect(
+      resolvePostgresSetupNonInteractive(
+        { postgresUrl: 'postgresql://u@h:5432/d' },
+        ambientPgEnv,
+        true,
+        false
+      )
+    ).toBe(true);
+    expect(resolvePostgresSetupNonInteractive({}, ambientPgEnv, false, false)).toBe(true);
+    expect(resolvePostgresConnectNonInteractive({}, ambientPgEnv, false)).toBe(true);
+
+    // 2. Interactive TTY with existing `config.json` + ambient `PGHOST`: prompts "Change these settings?" and keeps persisted URL when declined!
+    const existingCfg: GlobalSpannerConfig = {
+      backend: 'postgres',
+      postgresUrl: 'postgresql://prod_user@rds-prod.acme.internal:5432/spannercg',
+      registryDatabase: 'prod-reg',
+    };
+    const ttyDecline = makePrompter([false, false]);
+    const rTtyKeep = await runPostgresSetup({
+      prompt: ttyDecline.prompt,
+      readConfig: () => existingCfg,
+      writeProfile: () => '/tmp/cfg/config.json',
+      checkPreflight: async (o) => {
+        expect(o.postgresUrl).toBe(existingCfg.postgresUrl);
+        return { ok: true, serverVersion: '18.7' };
+      },
+      bootstrapRegistry: async () => ({ repoCount: 2 }),
+      installAgents: async () => {},
+      nonInteractive: false,
+      env: ambientPgEnv,
+    });
+    expect(rTtyKeep.status).toBe('complete');
+    expect(rTtyKeep.postgresUrl).toBe(existingCfg.postgresUrl);
+    expect(ttyDecline.log.some((l) => l.includes('confirm:Change these settings?'))).toBe(true);
+
+    // 3. Non-interactive without `--reconfigure`: persisted `config.json` still outranks ambient `PGHOST`:
+    const rNonTtyKeep = await runPostgresConnect({
+      prompt: makePrompter([]).prompt,
+      readConfig: () => existingCfg,
+      writeProfile: () => '/tmp/cfg/config.json',
+      probe: async (coords) => {
+        expect(coords.postgresUrl).toBe(existingCfg.postgresUrl);
+        return { ok: true, repoCount: 2 };
+      },
+      nonInteractive: true,
+      env: ambientPgEnv,
+    });
+    expect(rNonTtyKeep.status).toBe('complete');
+    expect(rNonTtyKeep.postgresUrl).toBe(existingCfg.postgresUrl);
+
+    // 4. With `--reconfigure` on TTY: prefills prompt initialValue from ambient `PG*` defaults!
+    const reconfPrompt = makePrompter(['', 'prod-reg']);
+    const rReconf = await runPostgresSetup({
+      prompt: reconfPrompt.prompt,
+      readConfig: () => existingCfg,
+      writeProfile: () => '/tmp/cfg/config.json',
+      reconfigure: true,
+      checkPreflight: async () => ({ ok: true, serverVersion: '18.7' }),
+      bootstrapRegistry: async () => ({ repoCount: 0 }),
+      nonInteractive: false,
+      env: ambientPgEnv,
+    });
+    expect(rReconf.status).toBe('complete');
+    expect(reconfPrompt.initialValues[0]).toBe(
+      'postgresql://ambient_user@ambient-local.internal:5439/ambient_db'
+    );
+    expect(rReconf.postgresUrl).toBe(
+      'postgresql://ambient_user@ambient-local.internal:5439/ambient_db'
+    );
+
+    // 5. Invalid ambient PGPORT in nonInteractive fresh run fails cleanly with invalid-url:
+    expect(
+      (
+        await runPostgresSetup({
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          nonInteractive: true,
+          env: { PGHOST: 'localhost', PGPORT: 'not-a-port' },
+        })
+      ).status
+    ).toBe('invalid-url');
+    expect(
+      (
+        await runPostgresConnect({
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          nonInteractive: true,
+          env: { PGHOST: 'localhost', PGPORT: 'not-a-port' },
+        })
+      ).status
+    ).toBe('invalid-url');
+  });
+
+  it('prompts via masked prompt.password in interactive mode when no password is in URL/env, while stripping secrets before writing config.json', async () => {
+    // 1. Setup with masked password containing `@`, `#`, `%`, `!` (URL has no username -> defaults username to PGUSER / postgres for authUrl, single-encodes special chars, keeps sanitizedUrl clean):
+    const writtenSetup: unknown[] = [];
+    const maskedSetup = makePrompter(
+      ['postgresql://pg.acme.internal:5432/spannercg', 'codegraph-registry', 'Masked@Secret#42%9!'],
+      { withPassword: true }
+    );
+    const rSetup = await runPostgresSetup({
+      prompt: maskedSetup.prompt,
+      readConfig: () => ({}),
+      writeProfile: (p) => {
+        writtenSetup.push(p);
+        return '/tmp/cfg/config.json';
+      },
+      checkPreflight: async (o) => {
+        const parsedAuth = new URL(o.postgresUrl);
+        expect(decodeURIComponent(parsedAuth.username)).toBe('postgres');
+        expect(decodeURIComponent(parsedAuth.password)).toBe('Masked@Secret#42%9!');
+        return { ok: true, serverVersion: '18.7' };
+      },
+      bootstrapRegistry: async (coords) => {
+        const parsedAuth = new URL(coords.postgresUrl!);
+        expect(decodeURIComponent(parsedAuth.password)).toBe('Masked@Secret#42%9!');
+        return { repoCount: 0 };
+      },
+      env: {},
+    });
+    expect(rSetup.status).toBe('complete');
+    expect(rSetup.postgresUrl).toBe('postgresql://pg.acme.internal:5432/spannercg');
+    expect(JSON.stringify(writtenSetup)).not.toContain('Masked');
+    expect(maskedSetup.log.some((l) => l.startsWith('password:'))).toBe(true);
+    expect(maskedSetup.log.join('\n')).not.toContain('Masked');
+
+    // 2. Connect with empty masked password submission (trust/peer/.pgpass mode):
+    const emptyPwConnect = makePrompter(
+      ['postgresql://ro_user@localhost:5432/spannercg', 'codegraph-registry', ''],
+      { withPassword: true }
+    );
+    const rEmptyPw = await runPostgresConnect({
+      prompt: emptyPwConnect.prompt,
+      readConfig: () => ({}),
+      writeProfile: () => '/tmp/cfg/config.json',
+      probe: async (coords) => {
+        expect(coords.postgresUrl).toBe('postgresql://ro_user@localhost:5432/spannercg');
+        return { ok: true, repoCount: 1 };
+      },
+      env: {},
+    });
+    expect(rEmptyPw.status).toBe('complete');
+
+    // 3. Cancel at masked password prompt on both setup and connect:
+    const cancelSetupPw = makePrompter(
+      ['postgresql://u@localhost:5432/spannercg', 'codegraph-registry', POSTGRES_CANCEL],
+      { withPassword: true }
+    );
+    expect(
+      (
+        await runPostgresSetup({
+          prompt: cancelSetupPw.prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          env: {},
+        })
+      ).status
+    ).toBe('cancelled');
+
+    const cancelConnectPw = makePrompter(
+      ['postgresql://u@localhost:5432/spannercg', 'codegraph-registry', POSTGRES_CANCEL],
+      { withPassword: true }
+    );
+    expect(
+      (
+        await runPostgresConnect({
+          prompt: cancelConnectPw.prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          env: {},
+        })
+      ).status
+    ).toBe('cancelled');
+
+    // 4. Masked password prompt is skipped when PGPASSWORD or SPANNERCG_POSTGRES_PASSWORD_CMD is set:
+    const skipWhenEnvPw = makePrompter(
+      ['postgresql://u@localhost:5432/spannercg', 'codegraph-registry'],
+      { withPassword: true }
+    );
+    const rSkipped = await runPostgresConnect({
+      prompt: skipWhenEnvPw.prompt,
+      readConfig: () => ({}),
+      writeProfile: () => '/tmp/cfg/config.json',
+      probe: async () => ({ ok: true, repoCount: 0 }),
+      env: { PGPASSWORD: 'already_in_env' },
+    });
+    expect(rSkipped.status).toBe('complete');
+    expect(skipWhenEnvPw.log.some((l) => l.startsWith('password:'))).toBe(false);
+  });
+
+  it('exercises tryHandlePostgresSetupCli & tryHandlePostgresConnectCli routing, Cloud connect non-hijack, and exit-code mapping', async () => {
+    const unusedClack: ClackImporter = async () => {
+      throw new Error('clack must not be loaded when prompt is injected or unhandled');
+    };
+
+    // 1. Explicit Cloud connect (`setup --backend cloud` or interactive picker -> `backend: 'cloud'`)
+    // MUST return `false` even when `config.json` is Postgres AND `SPANNERCG_POSTGRES_URL` is set!
+    const pgEnvWithUrl: NodeJS.ProcessEnv = {
+      SPANNERCG_POSTGRES_URL: 'postgresql://u:pw@pg.acme.internal:5432/spannercg',
+    };
+    const pgExisting: GlobalSpannerConfig = {
+      backend: 'postgres',
+      postgresUrl: 'postgresql://u@pg.acme.internal:5432/spannercg',
+      registryDatabase: 'codegraph-registry',
+    };
+    expect(
+      validatePostgresConnectFlags({ backend: 'cloud' }, pgEnvWithUrl, pgExisting)
+    ).toEqual({ handled: false });
+
+    const cloudHandled = await tryHandlePostgresConnectCli(
+      { backend: 'cloud' },
+      unusedClack,
+      {
+        env: pgEnvWithUrl,
+        stdinIsTTY: true,
+        readConfig: () => pgExisting,
+        writeProfile: () => '/tmp/cfg/config.json',
+      }
+    );
+    expect(cloudHandled).toBe(false);
+
+    // Unhandled Cloud setup also returns `false`:
+    expect(
+      await tryHandlePostgresSetupCli(
+        { backend: 'cloud', project: 'p', instance: 'i' },
+        unusedClack,
+        false,
+        {
+          env: {},
+          stdinIsTTY: false,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+        }
+      )
+    ).toBe(false);
+
+    // 2. Invalid setup & connect flags write redacted error to stderr and set exitCode = 1:
+    const stderrLines: string[] = [];
+    const exitCodes: number[] = [];
+    expect(
+      await tryHandlePostgresSetupCli(
+        { backend: 'postgres', project: 'gcp-proj' },
+        unusedClack,
+        false,
+        {
+          env: {},
+          stdinIsTTY: false,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          writeStderr: (s) => stderrLines.push(s),
+          setExitCode: (c) => exitCodes.push(c),
+        }
+      )
+    ).toBe(true);
+    expect(exitCodes).toEqual([1]);
+    expect(stderrLines.join('')).toContain('Cannot combine PostgreSQL setup');
+
+    stderrLines.length = 0;
+    exitCodes.length = 0;
+    expect(
+      await tryHandlePostgresConnectCli(
+        { backend: 'omni' },
+        unusedClack,
+        {
+          env: {},
+          stdinIsTTY: false,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          writeStderr: (s) => stderrLines.push(s),
+          setExitCode: (c) => exitCodes.push(c),
+        }
+      )
+    ).toBe(true);
+    expect(exitCodes).toEqual([1]);
+    expect(stderrLines.join('')).toContain('single-machine only');
+
+    // 3. Interactive picker setup (`fromInteractivePicker = true`) passes `nonInteractive: false` on TTY
+    // and maps `'complete'` / `'cancelled'` -> no exitCode vs failure -> `exitCode = 1`:
+    let seenNonInteractive: boolean | undefined;
+    exitCodes.length = 0;
+    expect(
+      await tryHandlePostgresSetupCli(
+        { backend: 'postgres' },
+        unusedClack,
+        true,
+        {
+          env: { PGHOST: 'rds.internal' },
+          stdinIsTTY: true,
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          setExitCode: (c) => exitCodes.push(c),
+          runSetupImpl: async (d) => {
+            seenNonInteractive = d.nonInteractive;
+            return { status: 'complete' };
+          },
+        }
+      )
+    ).toBe(true);
+    expect(seenNonInteractive).toBe(false);
+    expect(exitCodes).toEqual([]);
+
+    expect(
+      await tryHandlePostgresSetupCli(
+        { backend: 'postgres', postgresUrl: 'postgresql://u@h:5432/d' },
+        unusedClack,
+        false,
+        {
+          env: {},
+          stdinIsTTY: false,
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          setExitCode: (c) => exitCodes.push(c),
+          runSetupImpl: async () => ({ status: 'unreachable', message: 'down' }),
+        }
+      )
+    ).toBe(true);
+    expect(exitCodes).toEqual([1]);
+
+    // 4. Connect CLI success vs failure exit-code mapping:
+    exitCodes.length = 0;
+    expect(
+      await tryHandlePostgresConnectCli(
+        { backend: 'postgres' },
+        unusedClack,
+        {
+          env: { PGHOST: 'rds.internal' },
+          stdinIsTTY: true,
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          setExitCode: (c) => exitCodes.push(c),
+          runConnectImpl: async (d) => {
+            expect(d.nonInteractive).toBe(false);
+            return { status: 'cancelled' };
+          },
+        }
+      )
+    ).toBe(true);
+    expect(exitCodes).toEqual([]);
+
+    expect(
+      await tryHandlePostgresConnectCli(
+        { backend: 'postgres', postgresUrl: 'postgresql://ro@h:5432/d' },
+        unusedClack,
+        {
+          env: {},
+          stdinIsTTY: false,
+          prompt: makePrompter([]).prompt,
+          readConfig: () => ({}),
+          writeProfile: () => '/tmp/cfg/config.json',
+          setExitCode: (c) => exitCodes.push(c),
+          runConnectImpl: async () => ({ status: 'probe-failed', code: 'UNAVAILABLE', message: 'down' }),
+        }
+      )
+    ).toBe(true);
+    expect(exitCodes).toEqual([1]);
   });
 });

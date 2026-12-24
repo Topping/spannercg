@@ -17,6 +17,7 @@
 
 import {
   ALLOWED_PG_SSL_MODES,
+  parsePostgresWhatwgUrl,
   redactPostgresError,
   redactPostgresUrl,
   stripPostgresUrlCredentials,
@@ -56,6 +57,7 @@ export interface PostgresPrompter {
     initialValue?: string;
     placeholder?: string;
   }): Promise<string | symbol>;
+  password?(opts: { message: string }): Promise<string | symbol>;
   confirm(opts: { message: string; initialValue?: boolean }): Promise<boolean | symbol>;
   task<T>(start: string, work: () => Promise<T>): Promise<T>;
 }
@@ -338,8 +340,12 @@ export function validatePostgresConnectFlags(
   return { handled: true, ok: true };
 }
 
-function safeInitialUrlForPrompt(candidate: string | undefined, env: NodeJS.ProcessEnv): string {
-  if (candidate?.trim()) {
+function safeInitialUrlForPrompt(
+  candidate: string | undefined,
+  env: NodeJS.ProcessEnv,
+  preferAmbientDiscrete = false
+): string {
+  if (!preferAmbientDiscrete && candidate?.trim()) {
     try {
       return stripPostgresUrlCredentials(candidate.trim());
     } catch {
@@ -352,7 +358,70 @@ function safeInitialUrlForPrompt(candidate: string | undefined, env: NodeJS.Proc
   } catch {
     /* ignore malformed PG* env during initial prompt prefill */
   }
+  if (candidate?.trim()) {
+    try {
+      return stripPostgresUrlCredentials(candidate.trim());
+    } catch {
+      /* fall through to default placeholder */
+    }
+  }
   return DEFAULT_POSTGRES_PLACEHOLDER_URL;
+}
+
+function urlHasEmbeddedPassword(validatedUrl: string): boolean {
+  const { url } = parsePostgresWhatwgUrl(validatedUrl);
+  if (url.password !== '') return true;
+  for (const key of url.searchParams.keys()) {
+    if (/^(?:password|passwd|pwd|sslpassword)$/i.test(key)) return true;
+  }
+  return false;
+}
+
+function injectEphemeralPasswordIntoUrl(
+  validatedUrl: string,
+  password: string,
+  env: NodeJS.ProcessEnv
+): string {
+  const { url, dummyHost } = parsePostgresWhatwgUrl(validatedUrl);
+  if (!url.username) {
+    url.username = (env.PGUSER?.trim() || 'postgres').replace(/%/g, '%25');
+  }
+  // WHATWG `URL`'s userinfo setter percent-encodes `@`, `#`, `/`, `:`, `?`, and spaces
+  // automatically, while leaving literal `%` untouched; pre-encoding `%` -> `%25`
+  // guarantees `decodeURIComponent(url.password)` in `pg-pool.ts` round-trips 100% losslessly.
+  url.password = password.replace(/%/g, '%25');
+  const serialized = url.toString();
+  return dummyHost ? serialized.replace('@__cg_no_host__', '@') : serialized;
+}
+
+async function promptMaskedPasswordIfNeeded(opts: {
+  validatedUrl: string;
+  nonInteractive?: boolean;
+  prompt: PostgresPrompter;
+  env: NodeJS.ProcessEnv;
+}): Promise<{ cancelled: true } | { cancelled: false; authUrl: string }> {
+  if (
+    opts.nonInteractive ||
+    typeof opts.prompt.password !== 'function' ||
+    urlHasEmbeddedPassword(opts.validatedUrl) ||
+    Boolean(opts.env.PGPASSWORD) ||
+    Boolean(opts.env.SPANNERCG_POSTGRES_PASSWORD_CMD?.trim())
+  ) {
+    return { cancelled: false, authUrl: opts.validatedUrl };
+  }
+  const entered = await opts.prompt.password({
+    message: 'PostgreSQL password (masked; leave blank for trust/peer/.pgpass auth)',
+  });
+  if (typeof entered === 'symbol') {
+    return { cancelled: true };
+  }
+  if (entered.length === 0) {
+    return { cancelled: false, authUrl: opts.validatedUrl };
+  }
+  return {
+    cancelled: false,
+    authUrl: injectEphemeralPasswordIntoUrl(opts.validatedUrl, entered, opts.env),
+  };
 }
 
 function describeExistingNonPgBackend(existing: GlobalSpannerConfig): string {
@@ -474,17 +543,22 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
     }
   }
 
-  let discreteUrl: string | null = null;
-  try {
-    discreteUrl = buildPostgresUrlFromDiscrete(deps.discreteCoords, env);
-  } catch (err) {
-    const message = redactPostgresError(err).message;
-    prompt.error(message);
-    return { status: 'invalid-url', message };
+  let explicitDiscreteUrl: string | null = null;
+  if (deps.discreteCoords) {
+    try {
+      explicitDiscreteUrl = buildPostgresUrlFromDiscrete(deps.discreteCoords, env);
+    } catch (err) {
+      const message = redactPostgresError(err).message;
+      prompt.error(message);
+      return { status: 'invalid-url', message };
+    }
   }
 
   const explicitUrl =
-    deps.postgresUrl?.trim() || env.SPANNERCG_POSTGRES_URL?.trim() || discreteUrl || undefined;
+    deps.postgresUrl?.trim() ||
+    env.SPANNERCG_POSTGRES_URL?.trim() ||
+    explicitDiscreteUrl ||
+    undefined;
 
   let askCoords =
     !deps.nonInteractive &&
@@ -506,7 +580,20 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
     askCoords = change === true;
   }
 
-  let rawUrl = explicitUrl || (existingIsPostgres ? existing.postgresUrl : undefined) || '';
+  let rawUrl =
+    explicitUrl ||
+    (!deps.reconfigure && existingIsPostgres ? existing.postgresUrl : undefined) ||
+    '';
+  if (!rawUrl && deps.nonInteractive) {
+    try {
+      rawUrl = buildPostgresUrlFromDiscrete(undefined, env) ?? '';
+    } catch (err) {
+      const message = redactPostgresError(err).message;
+      prompt.error(message);
+      return { status: 'invalid-url', message };
+    }
+  }
+
   let registryDatabase =
     deps.registryDatabase?.trim() ||
     env.SPANNERCG_REGISTRY_DATABASE?.trim() ||
@@ -514,7 +601,11 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
     REGISTRY_DEFAULT_DATABASE;
 
   if (askCoords) {
-    const initialUrl = safeInitialUrlForPrompt(rawUrl, env);
+    const initialUrl = safeInitialUrlForPrompt(
+      existingIsPostgres ? existing.postgresUrl : rawUrl,
+      env,
+      Boolean(deps.reconfigure)
+    );
     const typedUrl = await prompt.text({
       message: 'PostgreSQL 18+ connection URL',
       initialValue: initialUrl,
@@ -562,6 +653,17 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
     return { status: 'invalid-registry-db', postgresUrl: sanitizedUrl, message };
   }
 
+  const pwPrompt = await promptMaskedPasswordIfNeeded({
+    validatedUrl,
+    nonInteractive: deps.nonInteractive,
+    prompt,
+    env,
+  });
+  if (pwPrompt.cancelled) {
+    return { status: 'cancelled' };
+  }
+  const authUrl = pwPrompt.authUrl;
+
   const label = formatSpannerBackendLabel({
     backend: 'postgres',
     postgresUrl: sanitizedUrl,
@@ -570,7 +672,7 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
   // 2 · Verify connectivity, PostgreSQL 18+ version, and writer privileges.
   const preflight = await prompt.task(`Checking PostgreSQL 18+ at ${label}…`, () =>
     checkPreflight({
-      postgresUrl: validatedUrl,
+      postgresUrl: authUrl,
       registryDatabase,
       requireWritePrivilege: true,
     })
@@ -605,7 +707,7 @@ export async function runPostgresSetup(deps: PostgresSetupDeps): Promise<Postgre
     gcpProjectId: 'postgres',
     instance: 'postgres',
     database: registryDatabase,
-    postgresUrl: validatedUrl,
+    postgresUrl: authUrl,
   };
   let repoCount = 0;
   try {
@@ -889,17 +991,22 @@ export async function runPostgresConnect(
     }
   }
 
-  let discreteUrl: string | null = null;
-  try {
-    discreteUrl = buildPostgresUrlFromDiscrete(deps.discreteCoords, env);
-  } catch (err) {
-    const message = redactPostgresError(err).message;
-    prompt.error(message);
-    return { status: 'invalid-url', message };
+  let explicitDiscreteUrl: string | null = null;
+  if (deps.discreteCoords) {
+    try {
+      explicitDiscreteUrl = buildPostgresUrlFromDiscrete(deps.discreteCoords, env);
+    } catch (err) {
+      const message = redactPostgresError(err).message;
+      prompt.error(message);
+      return { status: 'invalid-url', message };
+    }
   }
 
   const explicitUrl =
-    deps.postgresUrl?.trim() || env.SPANNERCG_POSTGRES_URL?.trim() || discreteUrl || undefined;
+    deps.postgresUrl?.trim() ||
+    env.SPANNERCG_POSTGRES_URL?.trim() ||
+    explicitDiscreteUrl ||
+    undefined;
 
   let askCoords =
     !deps.nonInteractive &&
@@ -918,7 +1025,20 @@ export async function runPostgresConnect(
     askCoords = re === true;
   }
 
-  let rawUrl = explicitUrl || (existingIsPostgres ? existing.postgresUrl : undefined) || '';
+  let rawUrl =
+    explicitUrl ||
+    (!deps.reconfigure && existingIsPostgres ? existing.postgresUrl : undefined) ||
+    '';
+  if (!rawUrl && deps.nonInteractive) {
+    try {
+      rawUrl = buildPostgresUrlFromDiscrete(undefined, env) ?? '';
+    } catch (err) {
+      const message = redactPostgresError(err).message;
+      prompt.error(message);
+      return { status: 'invalid-url', message };
+    }
+  }
+
   let registryDatabase =
     deps.registryDatabase?.trim() ||
     env.SPANNERCG_REGISTRY_DATABASE?.trim() ||
@@ -926,7 +1046,11 @@ export async function runPostgresConnect(
     REGISTRY_DEFAULT_DATABASE;
 
   if (askCoords) {
-    const initialUrl = safeInitialUrlForPrompt(rawUrl, env);
+    const initialUrl = safeInitialUrlForPrompt(
+      existingIsPostgres ? existing.postgresUrl : rawUrl,
+      env,
+      Boolean(deps.reconfigure)
+    );
     const typedUrl = await prompt.text({
       message: 'PostgreSQL 18+ connection URL',
       initialValue: initialUrl,
@@ -973,12 +1097,23 @@ export async function runPostgresConnect(
     return { status: 'invalid-registry-db', postgresUrl: sanitizedUrl, message };
   }
 
+  const pwPrompt = await promptMaskedPasswordIfNeeded({
+    validatedUrl,
+    nonInteractive: deps.nonInteractive,
+    prompt,
+    env,
+  });
+  if (pwPrompt.cancelled) {
+    return { status: 'cancelled' };
+  }
+  const authUrl = pwPrompt.authUrl;
+
   const coords: RegistryConfig = {
     backend: 'postgres',
     gcpProjectId: 'postgres',
     instance: 'postgres',
     database: registryDatabase,
-    postgresUrl: validatedUrl,
+    postgresUrl: authUrl,
   };
   const label = formatSpannerBackendLabel({
     backend: 'postgres',
@@ -988,7 +1123,7 @@ export async function runPostgresConnect(
   if (checkPreflight) {
     const pre = await prompt.task(`Checking PostgreSQL 18+ read access at ${label}…`, () =>
       checkPreflight({
-        postgresUrl: validatedUrl,
+        postgresUrl: authUrl,
         registryDatabase,
         requireWritePrivilege: false,
       })
@@ -1085,10 +1220,15 @@ export async function runPostgresConnect(
   };
 }
 
-/* v8 ignore start */
-type ClackImporter = (specifier: string) => Promise<typeof import('@clack/prompts')>;
+export type ClackImporter = (specifier: string) => Promise<typeof import('@clack/prompts')>;
 
-function buildClackPrompter(clack: typeof import('@clack/prompts')): PostgresPrompter {
+/* v8 ignore start */
+type ClackWithPassword = typeof import('@clack/prompts') & {
+  password(opts: { message: string }): Promise<string | symbol | undefined>;
+};
+
+function buildClackPrompter(rawClack: typeof import('@clack/prompts')): PostgresPrompter {
+  const clack = rawClack as ClackWithPassword;
   return {
     intro: (m: string) => clack.intro(m),
     outro: (m: string) => clack.outro(m),
@@ -1098,6 +1238,10 @@ function buildClackPrompter(clack: typeof import('@clack/prompts')): PostgresPro
     text: async (tOpts) => {
       const v = await clack.text(tOpts);
       return clack.isCancel(v) ? POSTGRES_CANCEL : (v as string);
+    },
+    password: async (pOpts) => {
+      const v = await clack.password(pOpts);
+      return clack.isCancel(v) ? POSTGRES_CANCEL : (v ?? '');
     },
     confirm: async (cOpts) => {
       const v = await clack.confirm(cOpts);
@@ -1115,11 +1259,85 @@ function buildClackPrompter(clack: typeof import('@clack/prompts')): PostgresPro
   };
 }
 
+function defaultWriteStderr(s: string): void {
+  process.stderr.write(s);
+}
+
+function defaultSetExitCode(code: number): void {
+  process.exitCode = code;
+}
+
+async function defaultConfigCallbacks(env: NodeJS.ProcessEnv): Promise<{
+  readConfig(): GlobalSpannerConfig;
+  writeProfile(profile: SpannerConnectionProfile, opts?: { registryDatabase?: string }): string;
+}> {
+  const mod = await import('./global-config');
+  return {
+    readConfig: () => mod.readGlobalConfig(env),
+    writeProfile: (profile, pOpts) => mod.writeConnectionProfile(profile, pOpts, env),
+  };
+}
+
+async function defaultInstallAgents(): Promise<void> {
+  const { runInstaller } = await import('../installer');
+  await runInstaller();
+}
+/* v8 ignore stop */
+
+export interface PostgresCliAdapterIo {
+  env?: NodeJS.ProcessEnv;
+  stdinIsTTY?: boolean;
+  readConfig?(): GlobalSpannerConfig;
+  writeProfile?(profile: SpannerConnectionProfile, opts?: { registryDatabase?: string }): string;
+  prompt?: PostgresPrompter;
+  installAgents?(): Promise<void>;
+  writeStderr?(text: string): void;
+  setExitCode?(code: number): void;
+  runSetupImpl?: typeof runPostgresSetup;
+  runConnectImpl?: typeof runPostgresConnect;
+}
+
 /**
- * Thin CLI adapter called from `src/bin/codegraph.ts` (`spannercg setup`) so all
+ * Determine whether `spannercg setup` should run non-interactively for PostgreSQL.
+ * Ambient discrete `PG*` env vars (such as `PGHOST`) never force `nonInteractive`
+ * on a TTY; only an explicit `--postgres-url` / `SPANNERCG_POSTGRES_URL` or a
+ * non-TTY stdin forces non-interactive execution.
+ */
+export function resolvePostgresSetupNonInteractive(
+  opts: { postgresUrl?: string },
+  env: NodeJS.ProcessEnv,
+  stdinIsTTY: boolean,
+  fromInteractivePicker = false
+): boolean {
+  if (fromInteractivePicker) {
+    return !stdinIsTTY;
+  }
+  const hasExplicitUrl = Boolean(
+    opts.postgresUrl?.trim() || env.SPANNERCG_POSTGRES_URL?.trim()
+  );
+  return Boolean(hasExplicitUrl || !stdinIsTTY);
+}
+
+/**
+ * Determine whether `spannercg connect` should run non-interactively for PostgreSQL.
+ * Ambient discrete `PG*` env vars never force `nonInteractive` on a TTY.
+ */
+export function resolvePostgresConnectNonInteractive(
+  opts: { postgresUrl?: string; nonInteractive?: boolean },
+  env: NodeJS.ProcessEnv,
+  stdinIsTTY: boolean
+): boolean {
+  const hasExplicitUrl = Boolean(
+    opts.postgresUrl?.trim() || env.SPANNERCG_POSTGRES_URL?.trim()
+  );
+  return Boolean(opts.nonInteractive || hasExplicitUrl || !stdinIsTTY);
+}
+
+/**
+ * CLI adapter called from `src/bin/codegraph.ts` (`spannercg setup`) so all
  * PostgreSQL flag validation, prompting, preflight, and persistence stay out of
  * the upstream CLI touchpoint. Returns `true` when handled (or failed with
- * `process.exitCode = 1`), or `false` when Cloud / Omni setup should proceed.
+ * `exitCode = 1`), or `false` when Cloud / Omni setup should proceed.
  */
 export async function tryHandlePostgresSetupCli(
   opts: {
@@ -1133,50 +1351,56 @@ export async function tryHandlePostgresSetupCli(
     hasOmniTarget?: boolean;
   },
   importESM: ClackImporter,
-  fromInteractivePicker = false
+  fromInteractivePicker = false,
+  io?: PostgresCliAdapterIo
 ): Promise<boolean> {
-  const { readGlobalConfig, writeConnectionProfile } = await import('./global-config');
-  const existing = readGlobalConfig();
-  const validated = validatePostgresSetupFlags(opts, process.env, existing);
+  const env = io?.env ?? process.env;
+  const stdinIsTTY = io?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
+  const writeStderr = io?.writeStderr ?? defaultWriteStderr;
+  const setExitCode = io?.setExitCode ?? defaultSetExitCode;
+  const cfgCbs =
+    io?.readConfig && io?.writeProfile
+      ? { readConfig: io.readConfig, writeProfile: io.writeProfile }
+      : await defaultConfigCallbacks(env);
+
+  const existing = cfgCbs.readConfig();
+  const validated = validatePostgresSetupFlags(opts, env, existing);
   if (!validated.handled) return false;
   if (!validated.ok) {
-    process.stderr.write(`✗ ${validated.error}\n`);
-    process.exitCode = 1;
+    writeStderr(`✗ ${validated.error}\n`);
+    setExitCode(1);
     return true;
   }
 
-  const clack = await importESM('@clack/prompts');
-  const hasExplicitUrl = Boolean(
-    opts.postgresUrl?.trim() ||
-      process.env.SPANNERCG_POSTGRES_URL?.trim() ||
-      process.env.PGHOST?.trim()
+  const prompt = io?.prompt ?? buildClackPrompter(await importESM('@clack/prompts'));
+  const nonInteractive = resolvePostgresSetupNonInteractive(
+    opts,
+    env,
+    stdinIsTTY,
+    fromInteractivePicker
   );
-  const nonInteractive = fromInteractivePicker
-    ? !process.stdin.isTTY
-    : Boolean(hasExplicitUrl || !process.stdin.isTTY);
+  const runImpl = io?.runSetupImpl ?? runPostgresSetup;
 
-  const result = await runPostgresSetup({
-    prompt: buildClackPrompter(clack),
-    readConfig: () => readGlobalConfig(),
-    writeProfile: (profile, pOpts) => writeConnectionProfile(profile, pOpts),
-    installAgents: async () => {
-      const { runInstaller } = await import('../installer');
-      await runInstaller();
-    },
+  const result = await runImpl({
+    prompt,
+    readConfig: cfgCbs.readConfig,
+    writeProfile: cfgCbs.writeProfile,
+    installAgents: io?.installAgents ?? defaultInstallAgents,
     postgresUrl: opts.postgresUrl,
     registryDatabase: opts.registryDb,
     reconfigure: opts.reconfigure,
     nonInteractive,
+    env,
   });
   if (result.status !== 'complete' && result.status !== 'cancelled') {
-    process.exitCode = 1;
+    setExitCode(1);
   }
   return true;
 }
 
 /**
- * Thin CLI adapter called from `src/bin/codegraph.ts` (`spannercg connect`).
- * Returns `true` when handled (or failed with `process.exitCode = 1`), or
+ * CLI adapter called from `src/bin/codegraph.ts` (`spannercg connect`).
+ * Returns `true` when handled (or failed with `exitCode = 1`), or
  * `false` when Cloud Spanner engineer setup should proceed.
  */
 export async function tryHandlePostgresConnectCli(
@@ -1189,42 +1413,44 @@ export async function tryHandlePostgresConnectCli(
     registryDatabase?: string;
     nonInteractive?: boolean;
   },
-  importESM: ClackImporter
+  importESM: ClackImporter,
+  io?: PostgresCliAdapterIo
 ): Promise<boolean> {
-  const { readGlobalConfig, writeConnectionProfile } = await import('./global-config');
-  const existing = readGlobalConfig();
-  const validated = validatePostgresConnectFlags(opts, process.env, existing);
+  const env = io?.env ?? process.env;
+  const stdinIsTTY = io?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
+  const writeStderr = io?.writeStderr ?? defaultWriteStderr;
+  const setExitCode = io?.setExitCode ?? defaultSetExitCode;
+  const cfgCbs =
+    io?.readConfig && io?.writeProfile
+      ? { readConfig: io.readConfig, writeProfile: io.writeProfile }
+      : await defaultConfigCallbacks(env);
+
+  const existing = cfgCbs.readConfig();
+  const validated = validatePostgresConnectFlags(opts, env, existing);
   if (!validated.handled) return false;
   if (!validated.ok) {
-    process.stderr.write(`✗ ${validated.error}\n`);
-    process.exitCode = 1;
+    writeStderr(`✗ ${validated.error}\n`);
+    setExitCode(1);
     return true;
   }
 
-  const clack = await importESM('@clack/prompts');
-  const hasExplicitUrl = Boolean(
-    opts.postgresUrl?.trim() ||
-      process.env.SPANNERCG_POSTGRES_URL?.trim() ||
-      process.env.PGHOST?.trim()
-  );
-  const nonInteractive = Boolean(opts.nonInteractive || hasExplicitUrl || !process.stdin.isTTY);
+  const prompt = io?.prompt ?? buildClackPrompter(await importESM('@clack/prompts'));
+  const nonInteractive = resolvePostgresConnectNonInteractive(opts, env, stdinIsTTY);
+  const runImpl = io?.runConnectImpl ?? runPostgresConnect;
 
-  const result = await runPostgresConnect({
-    prompt: buildClackPrompter(clack),
-    readConfig: () => readGlobalConfig(),
-    writeProfile: (profile, pOpts) => writeConnectionProfile(profile, pOpts),
-    installAgents: async () => {
-      const { runInstaller } = await import('../installer');
-      await runInstaller();
-    },
+  const result = await runImpl({
+    prompt,
+    readConfig: cfgCbs.readConfig,
+    writeProfile: cfgCbs.writeProfile,
+    installAgents: io?.installAgents ?? defaultInstallAgents,
     postgresUrl: opts.postgresUrl,
     registryDatabase: opts.registryDatabase,
     reconfigure: opts.reconfigure,
     nonInteractive,
+    env,
   });
   if (result.status !== 'complete' && result.status !== 'cancelled') {
-    process.exitCode = 1;
+    setExitCode(1);
   }
   return true;
 }
-/* v8 ignore stop */

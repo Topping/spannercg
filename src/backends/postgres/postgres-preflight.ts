@@ -143,8 +143,9 @@ export function postgresAuthErrorHint(
     }
     return (
       `Insufficient PostgreSQL privileges (${cleanMsg}). ` +
-      'Writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>` and write/owner access on target schemas; ' +
-      'read-only attached users can query existing graphs but cannot run index, sync, or drop-repo.'
+      'Read-only attached users require `GRANT USAGE ON SCHEMA "<schema>" TO <role>` and `GRANT ' +
+      'SELECT ON ALL TABLES IN SCHEMA "<schema>" TO <role>`; ' +
+      'writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>` and write/owner access on target schemas.'
     );
   }
 
@@ -188,9 +189,14 @@ export function classifyPostgresPreflightError(
   }
 
   if (sqlState === '42501' || grpcCode === 7) {
+    if (/insufficient PostgreSQL privileges/i.test(redacted.message)) {
+      return `Insufficient PostgreSQL privileges on ${label}: ${redacted.message}`;
+    }
     return (
       `Insufficient PostgreSQL privileges on ${label} (${redacted.message}). ` +
-      'Writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>`; read-only attached users require schema USAGE and table read privileges.'
+      'Writers require `GRANT CONNECT, CREATE ON DATABASE <db> TO <role>`; ' +
+      'read-only attached users require `GRANT USAGE ON SCHEMA "<schema>" TO <role>` and `GRANT ' +
+      'SELECT ON ALL TABLES IN SCHEMA "<schema>" TO <role>`.'
     );
   }
 

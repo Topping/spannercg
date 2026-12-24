@@ -259,6 +259,28 @@ describe('pg-ident: secret redaction, ReDoS resistance, AggregateError & fail-cl
     expect(redactPostgresUrl('postgresql://:onlypass@localhost/cg')).toBe(
       'postgresql://:***@localhost/cg'
     );
+    // Percent-encoded query parameter names (`?pass%77ord=`, `?sslpass%77ord=`, `?%70%61%73%73%77%64=`, `?%70%77%64=`)
+    // plus malformed percent sequences that would throw URIError on unguarded decodeURIComponent:
+    expect(
+      redactPostgresUrl(
+        'postgresql://cg@db.internal:5432/cg?pass%77ord=enc_sec_1&sslpass%77ord=enc_sec_2&sslmode=require'
+      )
+    ).toBe(
+      'postgresql://cg@db.internal:5432/cg?pass%77ord=***&sslpass%77ord=***&sslmode=require'
+    );
+    expect(
+      redactPostgresUrl(
+        'connect error on ("postgres://cg@db.internal:5432/cg?%70%61%73%73%77%64=enc_sec_3&%70%77%64=enc_sec_4&%E0%A4%A=keep").'
+      )
+    ).toBe(
+      'connect error on ("postgres://cg@db.internal:5432/cg?%70%61%73%73%77%64=***&%70%77%64=***&%E0%A4%A=keep").'
+    );
+    expect(
+      redactPostgresUrl('postgresql://cg@db.internal:5432/cg?pass%77ord=my space secret&sslmode=require')
+    ).toBe('postgresql://cg@db.internal:5432/cg?pass%77ord=***&sslmode=require');
+    expect(redactPostgresUrl('failed with ?pass%77ord=bare_enc_sec in query')).toBe(
+      'failed with ?pass%77ord=*** in query'
+    );
     expect(redactPostgresUrl('postgresql://cg_user@db.internal:5432/spannercg')).toBe(
       'postgresql://cg_user@db.internal:5432/spannercg'
     );

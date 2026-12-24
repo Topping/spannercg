@@ -537,9 +537,10 @@ export function asPostgresBackendError(err: unknown): SpannerBackendError {
   const grpcCode = rawNumCode ?? classifyPostgresGrpcCode(sqlState);
   const finalMsg =
     sqlState === '42501' &&
-    !/insufficient PostgreSQL privileges|GRANT CONNECT/i.test(redacted.message)
+    !/insufficient PostgreSQL privileges|GRANT CONNECT|GRANT USAGE/i.test(redacted.message)
       ? redacted.message +
-        ' (insufficient PostgreSQL privileges: write/admin operations require GRANT CONNECT, CREATE ON DATABASE <db> TO <role> and schema write/owner access; read-only roles can query existing graphs only)'
+        ' (insufficient PostgreSQL privileges: read-only attached engineers require GRANT USAGE ON SCHEMA "<schema>" TO <role> and GRANT ' +
+        'SELECT ON ALL TABLES IN SCHEMA "<schema>" TO <role>; write/admin operations require GRANT CONNECT, CREATE ON DATABASE <db> TO <role> and schema write/owner access)'
       : redacted.message;
   const wrapped = new SpannerBackendError(finalMsg, grpcCode);
   if (typeof redacted.stack === 'string') {

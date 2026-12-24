@@ -214,6 +214,9 @@ describePg('spannercg setup --backend postgres (live PostgreSQL 18+)', () => {
       xdgHome
     );
     expect(first.status).toBe(0);
+    expect(first.combined).toContain(
+      'Switching machine configuration from Google Cloud Spanner (instance stale-spanner-inst) to PostgreSQL.'
+    );
     expect(first.combined).toContain(`postgres @ ${pgEnv.host}:${pgEnv.port}/${pgEnv.database}`);
     expect(first.combined).toContain(regSchema);
     expect(first.combined).toContain('0 repositories');
@@ -296,6 +299,35 @@ describePg('spannercg setup --backend postgres (live PostgreSQL 18+)', () => {
       postgresUrl: stripPostgresUrlCredentials(pgEnv.appUrl),
       registryDatabase: regDb,
     });
+
+    // 6. Omni -> Postgres live CLI switch logs non-interactive switch notice and clears `endpoint` on disk:
+    const xdgOmniSwitch = fs.mkdtempSync(path.join(tmpRoot, 'xdg-omni-switch-'));
+    const omniEnvObj = { XDG_CONFIG_HOME: xdgOmniSwitch, APPDATA: xdgOmniSwitch };
+    writeConnectionProfile(
+      { backend: 'omni', endpoint: 'localhost:15000', project: 'default', instance: 'default' },
+      { registryDatabase: 'old-omni-reg' },
+      omniEnvObj
+    );
+    const omniToPg = execCli(
+      ['setup', '--backend', 'postgres', '--postgres-url', pgEnv.appUrl, '--registry-db', regDb],
+      xdgOmniSwitch
+    );
+    expect(omniToPg.status).toBe(0);
+    expect(omniToPg.combined).toContain(
+      'Switching machine configuration from local Spanner Omni (omni @ localhost:15000) to PostgreSQL.'
+    );
+    expect(omniToPg.combined).not.toContain(appPassword);
+    const omniSwitchedRaw = fs.readFileSync(globalConfigPath(omniEnvObj), 'utf8');
+    expect(omniSwitchedRaw).not.toContain(appPassword);
+    const omniSwitchedJson = JSON.parse(omniSwitchedRaw) as Record<string, unknown>;
+    expect(omniSwitchedJson).toEqual({
+      backend: 'postgres',
+      postgresUrl: stripPostgresUrlCredentials(pgEnv.appUrl),
+      registryDatabase: regDb,
+    });
+    expect(omniSwitchedJson).not.toHaveProperty('endpoint');
+    expect(omniSwitchedJson).not.toHaveProperty('project');
+    expect(omniSwitchedJson).not.toHaveProperty('instance');
   }, 120_000);
 
   it('rejects unreachable hosts, bad passwords, missing databases, insufficient writer privileges, and conflicting flags without writing config.json or leaking secrets', async () => {
