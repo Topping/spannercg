@@ -30,7 +30,7 @@ You don't call these tools yourself. The agent picks them up automatically after
 
 ## Configure your agents
 
-You can configure your agents either by installing the **SpannerCG plugin** (recommended for Antigravity, Claude Code, Codex, and team-wide rollouts) or via the **CLI installer** (`spannercg install`, for other coding agents).
+Use the **SpannerCG plugin** for Antigravity, Claude Code, Codex, or team-wide rollouts. For other supported agents, use the **CLI installer** (`spannercg install`). For [DeepSeek Harness](#configure-deepseek-harness) or other MCP agents, configure the MCP server manually.
 
 ### Install as an agent plugin (recommended)
 
@@ -133,9 +133,79 @@ The output is similar to the following:
 
 Adapt this block to your agent's MCP configuration format, then restart the agent. For a TOML example, run `spannercg install --print-config codex`.
 
+### Configure DeepSeek Harness
+
+You can use the same SpannerCG indexes in the DeepSeek Harness (DSH) CLI and desktop app. First, [connect to your instance](README.md#connect-as-an-individual-engineer) (if you haven't installed the SpannerCG CLI globally, run `npx -y @google-cloud/spannercg connect`), then configure the MCP server in DSH.
+
+#### Configure the DSH CLI
+
+1. Save the following [DSH profile patch](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.md#profiles) as `spannercg.yml`:
+
+   ```yaml
+   - insert:
+       - id: mcp-spannercg
+         name: '@deepseek-ai/dsh-mcp-client'
+         config:
+           serverName: spannercg
+           transport: stdio
+           command: spannercg
+           args: [serve, --mcp]
+   ```
+
+   If you haven't [installed the SpannerCG CLI](README.md#install-the-cli-platform-team-and-other-coding-agents), replace the `command` and `args` fields with the following lines. Keep both fields at the same indentation level as `transport`.
+
+   ```yaml
+   command: npx
+   args: ['-y', '@google-cloud/spannercg', 'serve', '--mcp']
+   ```
+
+2. In the directory where you saved `spannercg.yml`, run the following command to start the web profile:
+
+   ```bash
+   dsh web --patch ./spannercg.yml
+   ```
+
+   The patch applies until you stop DSH.
+
+3. Optional: To load the patch automatically, add the entire `- insert:` block to the top-level list in `$DSH_HOME/profiles/web/cordis.patch.yml` (for the `web` profile only) or `$DSH_HOME/cordis.patch.yml` (for all profiles). The default `$DSH_HOME` is `~/.dsh`. If the file contains an empty list (`[]`), replace it with the block; otherwise, append the block without overwriting existing entries. The next time you start DSH, run `dsh web` without the `--patch` flag.
+
+#### Configure the desktop app
+
+1. In **Connectors**, add an MCP server.
+2. In the **Name** field, enter `spannercg`.
+3. Select **Local command**.
+4. Enter the command for your installation. Add each argument in a separate field in the order shown.
+
+   | Installation | Command | Arguments |
+   |---|---|---|
+   | Global SpannerCG CLI | `spannercg` | `serve`, `--mcp` |
+   | Run with `npx` | `npx` | `-y`, `@google-cloud/spannercg`, `serve`, `--mcp` |
+
+5. Click **Save**.
+
+If the app can't find the command, enter the absolute path to the executable. On macOS or Linux, run `command -v spannercg` or `command -v npx` to find the path. If the app can't find `node`, add the directory that contains `node` to the connector's `PATH` environment variable.
+
+#### Verify the connection
+
+1. In a new DSH session, enter the following prompt:
+
+   > Use `spannercg_list_repos` to list the indexed repositories and their revisions.
+
+   If the instance has no indexed repositories, the connection works, but you need an indexed repository to complete the next step.
+
+2. In the following prompt, replace `REPO_ID` with an ID from the list and `FUNCTION_NAME` with the name of a function in that repository:
+
+   > Use `spannercg_explore` to find `FUNCTION_NAME` in `REPO_ID`. Which file defines the function?
+
+3. Verify that both tool calls succeed and that the file path matches the indexed revision.
+
+#### Disconnect SpannerCG
+
+In the desktop app or web UI, open the `spannercg` server in **Connectors** and click **Delete**. In the DSH CLI, remove the SpannerCG entry from your `cordis.patch.yml` file, or omit `--patch` if you used a temporary patch.
+
 ### Uninstall
 
-To remove the server from every configured agent, run the following command:
+To remove the server from agents configured by `spannercg install`, run the following command:
 
 ```bash
 spannercg uninstall

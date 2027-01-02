@@ -8,6 +8,7 @@
 
 - [The two roles](#the-two-roles)
 - [Get started](#get-started)
+  - [Ask your coding agent to set up SpannerCG](#ask-your-coding-agent-to-set-up-spannercg)
   - [Install as an agent plugin (recommended for engineers)](#install-as-an-agent-plugin-recommended-for-engineers)
   - [Install the CLI (platform team and other coding agents)](#install-the-cli-platform-team-and-other-coding-agents)
   - [Connect as an individual engineer](#connect-as-an-individual-engineer)
@@ -33,7 +34,33 @@ SpannerCG serves one shared code graph to a whole team. Which commands you run d
 
 ## Get started
 
-Every step is one command plus what you should see. SpannerCG runs on Node.js 22.16 or later.
+SpannerCG requires Node.js 22.16 or later. If you don't have access to a Spanner instance, you can [run Spanner Omni locally](#run-locally-with-spanner-omni-instead-of-cloud-spanner) or [set up a shared instance for your team](#onboard-repos-as-the-platform-team).
+
+### Ask your coding agent to set up SpannerCG
+
+If your coding agent can run commands or edit its settings, copy and paste the following prompt into a chat with your agent (if you already installed the SpannerCG plugin, ask it to "Set up SpannerCG" instead):
+
+```text
+Set up SpannerCG for this agent only. Read the setup guide:
+https://raw.githubusercontent.com/cloudspannerecosystem/spannercg/main/using-spannercg.md
+
+Reuse the existing SpannerCG configuration if available. For a new setup,
+install the SpannerCG plugin or configure the SpannerCG MCP server over
+stdio if this agent doesn't support the plugin.
+
+If I don't have a connection yet, ask me for my Google Cloud project ID
+and Spanner instance ID, then
+run `npx -y @google-cloud/spannercg connect --project <PROJECT_ID> --instance <INSTANCE_ID>`
+(or `setup --backend omni`). Don't create cloud resources or index repositories.
+
+Verify the connection with `npx -y @google-cloud/spannercg repos` and show
+me the result. If I need to sign in or start a new session to load the
+MCP server, tell me how to finish setup and verify `spannercg_explore`.
+```
+
+If the connection succeeds, your agent lists the indexed repositories or tells you that the instance has no indexed repositories.
+
+To configure your agent manually, [install the plugin](#install-as-an-agent-plugin-recommended-for-engineers), [install the CLI](#install-the-cli-platform-team-and-other-coding-agents), or see [Configure your agents](using-spannercg.md#configure-your-agents) for agent-specific instructions.
 
 ### Install as an agent plugin (recommended for engineers)
 
